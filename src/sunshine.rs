@@ -38,6 +38,8 @@ impl Sunshine {
             .timeout(Duration::from_secs(15))
             // Sunshine uses a self-signed cert; only trust it blindly on this machine.
             .danger_accept_invalid_certs(local)
+            // A redirect means "not set up / not logged in": report it, don't follow it.
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
         Ok(Self {
             http,
@@ -100,8 +102,16 @@ impl Sunshine {
     }
 }
 
-/// Sunshine's assets folder (`SUNSHINE_ASSETS_DIR`).
-pub const ASSETS_DIR: &str = "/usr/share/sunshine";
+/// Sunshine's assets folder (`SUNSHINE_ASSETS_DIR`): the package's share dir on
+/// Linux, `assets` next to sunshine.exe on Windows (default install folder).
+pub fn assets_dir() -> std::path::PathBuf {
+    if cfg!(windows) {
+        let base = std::env::var_os("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into());
+        Path::new(&base).join("Sunshine").join("assets")
+    } else {
+        "/usr/share/sunshine".into()
+    }
+}
 
 /// The ids Sunshine assigns to `apps` (in file order), as Moonlight sees them.
 /// Mirrors `calculate_app_id` in Sunshine's src/process.cpp (2026.914):
@@ -161,6 +171,13 @@ fn sha256_hex(p: &Path) -> Option<String> {
 
 fn check(resp: reqwest::blocking::Response) -> Result<Value> {
     let status = resp.status();
+    if status.is_redirection() {
+        let to = resp.headers().get("location").and_then(|l| l.to_str().ok()).unwrap_or("").to_string();
+        if to.contains("welcome") {
+            bail!("o Sunshine ainda não tem usuário: abra o Web UI ({}) e crie usuário e senha", resp.url().origin().ascii_serialization());
+        }
+        bail!("Sunshine API redirecionou para {to:?} ({status})");
+    }
     let body: Value = resp.json().unwrap_or(Value::Null);
     if !status.is_success() || body["status"] == json!(false) {
         bail!("Sunshine API error {status}: {body}");
@@ -169,7 +186,17 @@ fn check(resp: reqwest::blocking::Response) -> Result<Value> {
 }
 
 pub fn is_managed(app: &Value) -> bool {
-    app["cmd"].as_str().is_some_and(|c| c.contains(MARKER))
+    // Windows: `"C:\...\tvgames.exe" launch <id>`.
+    app["cmd"].as_str().is_some_and(|c| c.replace(".exe\"", "").replace('"', "").contains(MARKER))
+}
+
+/// The binary as a command word: quoted on Windows, where the path usually
+/// has spaces (Sunshine splits `cmd` like a Windows command line).
+fn exe_word(exe: &Path) -> String {
+    let s = exe.display().to_string();
+    // `canonicalize` gives a `\\?\C:\...` path on Windows; Sunshine wants the plain one.
+    let s = s.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(s);
+    if cfg!(windows) { format!("\"{s}\"") } else { s }
 }
 
 fn project(app: &Value) -> Value {
@@ -184,7 +211,7 @@ fn project(app: &Value) -> Value {
 
 /// Sunshine app entry for a game. `exe` is the installed `tvgames` binary.
 pub fn app_for(game: &Game, exe: &Path, image: Option<&Path>) -> Value {
-    let exe = exe.display();
+    let exe = exe_word(exe);
     let mut app = json!({
         "name": game.title,
         "cmd": format!("{exe} launch {}", game.id),
@@ -220,11 +247,25 @@ mod tests {
             art: None,
         };
         let app = app_for(&g, Path::new("/home/u/.cargo/bin/tvgames"), Some(Path::new("/c/a.png")));
-        assert_eq!(app["cmd"], "/home/u/.cargo/bin/tvgames launch steam:570");
-        assert_eq!(app["prep-cmd"][0]["undo"], "/home/u/.cargo/bin/tvgames session stop");
+        #[cfg(unix)]
+        {
+            assert_eq!(app["cmd"], "/home/u/.cargo/bin/tvgames launch steam:570");
+            assert_eq!(app["prep-cmd"][0]["undo"], "/home/u/.cargo/bin/tvgames session stop");
+        }
         assert_eq!(app["image-path"], "/c/a.png");
         assert!(is_managed(&app));
         assert!(!is_managed(&json!({"name": "Desktop"})));
+    }
+
+    #[test]
+    fn windows_cmd_is_quoted_and_still_managed() {
+        let app = json!({"cmd": r#""C:\Users\G\.cargo\bin\tvgames.exe" launch steam:570"#});
+        assert!(is_managed(&app));
+        #[cfg(windows)]
+        assert_eq!(
+            exe_word(Path::new(r"\\?\C:\Users\G\.cargo\bin\tvgames.exe")),
+            r#""C:\Users\G\.cargo\bin\tvgames.exe""#
+        );
     }
 
     #[test]

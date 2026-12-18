@@ -126,20 +126,48 @@ fn main() -> Result<()> {
 /// `~/.cache/tvgames/tvgames.log`.
 fn log_to_file_when_headless() {
     use std::io::IsTerminal;
-    use std::os::fd::AsRawFd;
     if std::io::stderr().is_terminal() {
         return;
     }
     let path = cache_dir().join("tvgames.log");
     let _ = std::fs::create_dir_all(cache_dir());
     let Ok(file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) else { return };
+    #[cfg(unix)]
     unsafe {
+        use std::os::fd::AsRawFd;
         libc::dup2(file.as_raw_fd(), 1);
         libc::dup2(file.as_raw_fd(), 2);
     }
-    let now = std::process::Command::new("date").arg("+%F %T").output().ok();
-    let now = now.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-    eprintln!("\n=== {now} tvgames {}", std::env::args().skip(1).collect::<Vec<_>>().join(" "));
+    // std looks the handles up on every write, and children inherit them.
+    #[cfg(windows)]
+    unsafe {
+        use std::os::windows::io::IntoRawHandle;
+        use windows_sys::Win32::System::Console::{SetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
+        let h = file.into_raw_handle();
+        SetStdHandle(STD_OUTPUT_HANDLE, h as _);
+        SetStdHandle(STD_ERROR_HANDLE, h as _);
+    }
+    eprintln!("\n=== {} UTC tvgames {}", utc_now(), std::env::args().skip(1).collect::<Vec<_>>().join(" "));
+}
+
+/// `YYYY-MM-DD HH:MM:SS` in UTC, without a date crate or a `date` binary.
+fn utc_now() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}", rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
 fn run(cli: Cli) -> Result<()> {
@@ -164,6 +192,8 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Session { action: SessionAction::Stop } => {
             hotkey::stop_watcher();
+            // Windows: Sunshine ends `launch` outright; stop what it left running.
+            launch::cleanup_leftover();
             // Achievements may have been unlocked: let the API refresh progress.
             cheevos::mark_dirty();
             display::stop()
@@ -361,8 +391,15 @@ fn doctor(cfg: &Config) -> Result<()> {
         Ok(outs) => {
             let found = outs.iter().any(|o| o.name == cfg.display.output);
             println!("[{}] tela de stream {} ({:?})", ok(found), cfg.display.output, outs.iter().map(|o| &o.name).collect::<Vec<_>>());
+            if cfg!(windows) {
+                for o in &outs {
+                    let primary = if o.priority == 1 { ", principal" } else { "" };
+                    println!("      {} {}{primary}", o.name, o.mode_id);
+                }
+                println!("      no Windows a troca de tela é feita pelo Sunshine (opção Display device)");
+            }
         }
-        Err(e) => println!("[{}] kscreen-doctor: {e:#}", ok(false)),
+        Err(e) => println!("[{}] telas: {e:#}", ok(false)),
     }
 
     let tv = tv::Tv::new(&cfg.tv.adb_serial);

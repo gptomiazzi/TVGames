@@ -1,8 +1,9 @@
 //! Hydra Launcher: reads the `!games!` records of its LevelDB (`hydra-db`).
 //!
 //! Hydra only stores an `executablePath` after the user points it at the game's
-//! executable. Records without it are reported as skipped. Windows executables
-//! are started with Steam's Proton (`proton run`), one compat prefix per game.
+//! executable. Records without it are reported as skipped. On Linux, Windows
+//! executables are started with Steam's Proton (`proton run`), one compat prefix
+//! per game; on Windows they run directly.
 //! Untested end-to-end: no Hydra game on this machine has an executable yet.
 
 use super::{steam, Provider};
@@ -66,7 +67,12 @@ impl Provider for Hydra {
 fn game_for(cfg: &Config, g: &HydraGame, exe: &str, proton: Option<&Path>) -> Option<Game> {
     let is_windows = exe.to_lowercase().ends_with(".exe");
     let exe_name = Path::new(exe).file_name()?.to_string_lossy().into_owned();
-    let (launch, env, wait) = if is_windows {
+    let (launch, env, wait) = if is_windows && cfg!(windows) {
+        // Native: the game (or the launcher it restarts through) runs from its folder.
+        let dir = Path::new(exe).parent()?.display().to_string();
+        let pattern = format!("{}\\", dir.trim_end_matches('\\'));
+        (vec![exe.to_string()], vec![], WaitSpec::Process { pattern, start_timeout_secs: 120 })
+    } else if is_windows {
         let proton = proton?;
         let compat = g
             .wine_prefix_path
@@ -164,6 +170,25 @@ mod tests {
         assert_eq!(games[1].executable_path.as_deref(), Some("/x/b.exe"));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_game_runs_natively_and_waits_on_its_folder() {
+        let cfg = Config::default();
+        let g = HydraGame {
+            title: "G".into(),
+            shop: "steam".into(),
+            object_id: "42".into(),
+            executable_path: None,
+            wine_prefix_path: None,
+            is_deleted: false,
+        };
+        let game = game_for(&cfg, &g, r"D:\Games\G\G.exe", None).unwrap();
+        assert_eq!(game.launch, vec![r"D:\Games\G\G.exe"]);
+        assert!(game.env.is_empty());
+        assert_eq!(game.wait, WaitSpec::Process { pattern: r"D:\Games\G\".into(), start_timeout_secs: 120 });
+    }
+
+    #[cfg(unix)]
     #[test]
     fn windows_game_uses_proton_with_compat_dir() {
         let cfg = Config::default();

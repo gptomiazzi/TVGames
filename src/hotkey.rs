@@ -5,20 +5,25 @@
 //!
 //! `session start` spawns `tvgames hotkey-watch` in the background; `session stop`
 //! kills it.
+//!
+//! Linux reads the evdev devices whose name contains `device_match`. Windows
+//! polls XInput (Sunshine's pads are virtual Xbox 360 controllers there):
+//! XInput has no device names, so any pad counts, and `guide` is not reported.
 
 use crate::config::{cache_dir, Config};
 use crate::sunshine::Sunshine;
 use anyhow::{bail, Context, Result};
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 const EV_KEY: u16 = 0x01;
 /// `struct input_event` on 64-bit Linux: timeval (16) + type (2) + code (2) + value (4).
+#[cfg(unix)]
 const EVENT_SIZE: usize = 24;
 const WATCH_ARG: &str = "hotkey-watch";
 
@@ -55,19 +60,34 @@ fn pid_file() -> PathBuf {
 pub fn spawn_watcher() -> Result<()> {
     stop_watcher();
     let exe = std::env::current_exe()?;
-    let child = {
+    let mut cmd = Command::new(exe);
+    cmd.arg(WATCH_ARG).stdin(Stdio::null());
+    #[cfg(unix)]
+    {
         use std::os::unix::process::CommandExt;
-        Command::new(exe)
-            .arg(WATCH_ARG)
-            .stdin(Stdio::null())
-            // Own process group: not part of Sunshine's prep-cmd/app groups.
-            .process_group(0)
-            .spawn()
-            .context("spawning hotkey watcher")?
-    };
+        // Own process group: not part of Sunshine's prep-cmd/app groups.
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // No console window, and out of Sunshine's job if the job allows it.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB);
+        if let Ok(child) = cmd.spawn() {
+            return record_watcher(child.id());
+        }
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let child = cmd.spawn().context("spawning hotkey watcher")?;
+    record_watcher(child.id())
+}
+
+fn record_watcher(pid: u32) -> Result<()> {
     std::fs::create_dir_all(cache_dir())?;
-    std::fs::write(pid_file(), child.id().to_string())?;
-    eprintln!("tvgames: hotkey watcher started (pid {})", child.id());
+    std::fs::write(pid_file(), pid.to_string())?;
+    eprintln!("tvgames: hotkey watcher started (pid {pid})");
     Ok(())
 }
 
@@ -76,12 +96,21 @@ pub fn stop_watcher() {
     let _ = std::fs::remove_file(pid_file());
     let Ok(pid) = text.trim().parse::<i32>() else { return };
     // Only kill it if that pid is still our watcher.
-    let is_watcher = std::fs::read(format!("/proc/{pid}/cmdline"))
-        .is_ok_and(|c| c.split(|b| *b == 0).any(|a| a == WATCH_ARG.as_bytes()));
-    if is_watcher {
-        unsafe { libc::kill(pid, libc::SIGTERM) };
-        eprintln!("tvgames: hotkey watcher stopped (pid {pid})");
+    if !crate::launch::matching_pids(&format!(" {WATCH_ARG} ")).contains(&pid) {
+        return;
     }
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+    // It has no window to close: end it outright.
+    #[cfg(windows)]
+    let _ = Command::new("taskkill")
+        .args(["/F", "/PID", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    eprintln!("tvgames: hotkey watcher stopped (pid {pid})");
 }
 
 #[derive(Default)]
@@ -109,6 +138,7 @@ fn apply_key(state: &mut PadState, combo: &HashSet<u16>, code: u16, value: i32, 
 }
 
 /// (type, code, value) of a raw `input_event`.
+#[cfg(unix)]
 fn parse_event(buf: &[u8; EVENT_SIZE]) -> (u16, u16, i32) {
     let ty = u16::from_ne_bytes([buf[16], buf[17]]);
     let code = u16::from_ne_bytes([buf[18], buf[19]]);
@@ -117,6 +147,7 @@ fn parse_event(buf: &[u8; EVENT_SIZE]) -> (u16, u16, i32) {
 }
 
 /// `/dev/input/eventN` of every device whose name contains `name_match`.
+#[cfg(unix)]
 fn find_pads(devices: &str, name_match: &str) -> Vec<PathBuf> {
     devices
         .split("\n\n")
@@ -145,11 +176,12 @@ pub fn watch(cfg: &Config) -> Result<()> {
     signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&stop))?;
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&stop))?;
 
-    let pads: Arc<Mutex<HashMap<PathBuf, PadState>>> = Arc::default();
+    let pads: Pads = Arc::default();
     let mut last_scan: Option<Instant> = None;
     eprintln!("tvgames: hotkey watcher waiting for {:?} held {hold:?}", cfg.hotkey.buttons);
 
     while !stop.load(Ordering::Relaxed) {
+        #[cfg(unix)]
         if last_scan.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
             last_scan = Some(Instant::now());
             let devices = std::fs::read_to_string("/proc/bus/input/devices").unwrap_or_default();
@@ -163,6 +195,11 @@ pub fn watch(cfg: &Config) -> Result<()> {
                 eprintln!("tvgames: hotkey watching {}", path.display());
                 spawn_reader(path, Arc::clone(&pads), Arc::clone(&combo));
             }
+        }
+        #[cfg(windows)]
+        {
+            let _ = &mut last_scan;
+            poll_xinput(&pads, &combo);
         }
         let triggered = pads
             .lock()
@@ -179,9 +216,68 @@ pub fn watch(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
-fn spawn_reader(path: PathBuf, pads: Arc<Mutex<HashMap<PathBuf, PadState>>>, combo: Arc<HashSet<u16>>) {
+/// Pad key (evdev path, or `xinput<N>` on Windows) -> its state.
+type Pads = Arc<Mutex<HashMap<PathBuf, PadState>>>;
+
+/// XInput button bit -> the evdev code the combo is expressed in.
+#[cfg(windows)]
+const XINPUT_BUTTONS: [(u16, u16); 10] = [
+    (0x1000, 0x130), // A
+    (0x2000, 0x131), // B
+    (0x4000, 0x133), // X
+    (0x8000, 0x134), // Y
+    (0x0100, 0x136), // LB
+    (0x0200, 0x137), // RB
+    (0x0020, 0x13a), // Back/Select
+    (0x0010, 0x13b), // Start
+    (0x0040, 0x13d), // L3
+    (0x0080, 0x13e), // R3
+];
+
+/// Feeds the current state of each XInput slot into `pads`.
+#[cfg(windows)]
+fn poll_xinput(pads: &Pads, combo: &HashSet<u16>) {
+    use windows_sys::Win32::UI::Input::XboxController::{XInputGetState, XINPUT_STATE};
+    let now = Instant::now();
+    let mut map = pads.lock().unwrap();
+    for slot in 0..4u32 {
+        let key = PathBuf::from(format!("xinput{slot}"));
+        let mut state: XINPUT_STATE = unsafe { std::mem::zeroed() };
+        if unsafe { XInputGetState(slot, &mut state) } != 0 {
+            if map.remove(&key).is_some() {
+                eprintln!("tvgames: hotkey lost {}", key.display());
+            }
+            continue;
+        }
+        let pad = map.entry(key.clone()).or_insert_with(|| {
+            eprintln!("tvgames: hotkey watching {}", key.display());
+            PadState::default()
+        });
+        apply_buttons(pad, combo, state.Gamepad.wButtons, now);
+    }
+}
+
+/// Applies an XInput button mask as press/release events.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn apply_buttons(pad: &mut PadState, combo: &HashSet<u16>, mask: u16, now: Instant) {
+    #[cfg(windows)]
+    let table = XINPUT_BUTTONS;
+    #[cfg(not(windows))]
+    let table: [(u16, u16); 2] = [(0x0020, 0x13a), (0x0010, 0x13b)];
+    for (bit, code) in table {
+        let down = mask & bit != 0;
+        // Re-pressing a held key keeps its start time; only changes matter.
+        if down != pad.pressed.contains(&code) {
+            apply_key(pad, combo, code, i32::from(down), now);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn spawn_reader(path: PathBuf, pads: Pads, combo: Arc<HashSet<u16>>) {
     std::thread::spawn(move || {
         let res = (|| -> Result<()> {
+            use std::io::Read;
             let mut f = std::fs::File::open(&path)?;
             let mut buf = [0u8; EVENT_SIZE];
             loop {
@@ -227,6 +323,7 @@ mod tests {
         assert!(s.combo_since.is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn parses_raw_input_event() {
         let mut buf = [0u8; EVENT_SIZE];
@@ -236,6 +333,7 @@ mod tests {
         assert_eq!(parse_event(&buf), (EV_KEY, 0x13b, 1));
     }
 
+    #[cfg(unix)]
     #[test]
     fn finds_only_sunshine_gamepads() {
         let devices = "I: Bus=0003\nN: Name=\"GameSir T4 pro\"\nH: Handlers=kbd event9 js0\n\n\
@@ -246,6 +344,22 @@ mod tests {
             find_pads(devices, "Sunshine"),
             vec![PathBuf::from("/dev/input/event24"), PathBuf::from("/dev/input/event9")]
         );
+    }
+
+    #[test]
+    fn xinput_mask_drives_the_combo() {
+        let c = combo();
+        let mut s = PadState::default();
+        let t0 = Instant::now();
+        apply_buttons(&mut s, &c, 0x0020 | 0x1000, t0); // Back + A
+        assert!(s.combo_since.is_none());
+        apply_buttons(&mut s, &c, 0x0020 | 0x0010, t0); // Back + Start
+        assert_eq!(s.combo_since, Some(t0));
+        // Still held on the next poll: the timer keeps running.
+        apply_buttons(&mut s, &c, 0x0020 | 0x0010, t0 + Duration::from_millis(50));
+        assert_eq!(s.combo_since, Some(t0));
+        apply_buttons(&mut s, &c, 0x0010, t0);
+        assert!(s.combo_since.is_none());
     }
 
     #[test]

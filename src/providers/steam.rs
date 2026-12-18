@@ -21,6 +21,9 @@ struct AppState {
     name: String,
     #[serde(rename = "StateFlags", default)]
     state_flags: Option<String>,
+    /// Folder under `steamapps/common`.
+    #[serde(default)]
+    installdir: Option<String>,
 }
 
 /// Steam "apps" that are tools, not games.
@@ -44,8 +47,9 @@ impl Provider for Steam {
             return Ok(out);
         }
         let root = &cfg.steam.root;
-        if cfg.steam.big_picture && super::emulator::program_exists("steam") {
-            out.games.push(big_picture());
+        let client = steam_command(root);
+        if cfg.steam.big_picture && client.last().is_some_and(|c| super::emulator::program_exists(c)) {
+            out.games.push(big_picture(root));
         }
         for lib in library_paths(root)? {
             let apps = lib.join("steamapps");
@@ -72,7 +76,8 @@ impl Provider for Steam {
                             out.skip("steam", &app.name, "not fully installed");
                             continue;
                         }
-                        out.games.push(game_for(root, &app.appid, &app.name));
+                        let dir = app.installdir.as_ref().map(|d| apps.join("common").join(d));
+                        out.games.push(game_for(root, &app.appid, &app.name, dir.as_deref()));
                     }
                     Err(e) => out.skip("steam", path.display().to_string(), format!("{e:#}")),
                 }
@@ -82,7 +87,26 @@ impl Provider for Steam {
     }
 }
 
-pub fn game_for(steam_root: &Path, appid: &str, name: &str) -> Game {
+/// The Steam client followed by a `steam://` URL opens it in the running client.
+/// Linux: `setsid steam`, so a client started here stays out of Sunshine's
+/// process group (Sunshine kills that group when the stream ends); Windows:
+/// `steam.exe` from the Steam folder (`launch` keeps it out of Sunshine's job).
+pub fn steam_command(steam_root: &Path) -> Vec<String> {
+    if cfg!(windows) {
+        vec![steam_root.join("steam.exe").display().to_string()]
+    } else {
+        vec!["setsid".into(), "steam".into()]
+    }
+}
+
+fn with_url(steam_root: &Path, url: String) -> Vec<String> {
+    let mut v = steam_command(steam_root);
+    v.push(url);
+    v
+}
+
+/// `install_dir`: the game's `steamapps/common/<installdir>` folder.
+pub fn game_for(steam_root: &Path, appid: &str, name: &str, install_dir: Option<&Path>) -> Game {
     Game {
         id: format!("steam:{appid}"),
         title: name.to_string(),
@@ -91,19 +115,26 @@ pub fn game_for(steam_root: &Path, appid: &str, name: &str) -> Game {
         launcher: false,
         rom: None,
         platform: None,
-        // setsid: if this starts the Steam client, keep it out of Sunshine's
-        // process group (Sunshine kills that group when the stream ends).
-        launch: vec!["setsid".into(), "steam".into(), format!("steam://rungameid/{appid}")],
+        launch: with_url(steam_root, format!("steam://rungameid/{appid}")),
         env: vec![],
-        // Steam's reaper process carries `AppId=<id>` for the game's whole lifetime.
-        wait: WaitSpec::Process { pattern: format!("AppId={appid} "), start_timeout_secs: 180 },
+        wait: WaitSpec::Process { pattern: wait_pattern(appid, install_dir), start_timeout_secs: 180 },
         art: Some(steam_art(steam_root, appid)),
     }
 }
 
+/// Linux: Steam's reaper process carries `AppId=<id>` for the game's whole
+/// lifetime. Windows has no reaper; the game's processes run from its install
+/// folder, so their executable path starts with it.
+fn wait_pattern(appid: &str, install_dir: Option<&Path>) -> String {
+    match install_dir {
+        Some(dir) if cfg!(windows) => format!("{}\\", dir.display().to_string().replace('/', "\\").trim_end_matches('\\')),
+        _ => format!("AppId={appid} "),
+    }
+}
+
 /// Steam's controller UI, opened inside the running Steam client.
-pub fn big_picture() -> Game {
-    let icon = Path::new("/usr/share/sunshine/steam.png");
+pub fn big_picture(steam_root: &Path) -> Game {
+    let icon = crate::sunshine::assets_dir().join("steam.png");
     Game {
         id: "steam:bigpicture".into(),
         title: "Steam Big Picture".into(),
@@ -112,12 +143,10 @@ pub fn big_picture() -> Game {
         launcher: true,
         rom: None,
         platform: None,
-        launch: vec!["setsid".into(), "steam".into(), "steam://open/bigpicture".into()],
+        launch: with_url(steam_root, "steam://open/bigpicture".into()),
         env: vec![],
-        wait: WaitSpec::UntilStopped {
-            on_stop: vec!["setsid".into(), "steam".into(), "steam://close/bigpicture".into()],
-        },
-        art: icon.exists().then(|| ArtSource::File(icon.to_path_buf())),
+        wait: WaitSpec::UntilStopped { on_stop: with_url(steam_root, "steam://close/bigpicture".into()) },
+        art: icon.exists().then_some(ArtSource::File(icon)),
     }
 }
 
@@ -246,8 +275,29 @@ mod tests {
 
     #[test]
     fn game_waits_on_exact_appid() {
-        let g = game_for(Path::new("/nonexistent"), "570", "Dota 2");
+        let g = game_for(Path::new("/nonexistent"), "570", "Dota 2", None);
         assert_eq!(g.wait, WaitSpec::Process { pattern: "AppId=570 ".into(), start_timeout_secs: 180 });
+        assert_eq!(g.launch.last().map(String::as_str), Some("steam://rungameid/570"));
+        #[cfg(unix)]
         assert_eq!(g.launch, vec!["setsid", "steam", "steam://rungameid/570"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_game_waits_on_install_folder() {
+        let root = Path::new("c:/program files (x86)/steam");
+        let dir = Path::new(r"D:\SteamLibrary\steamapps\common\dota 2 beta");
+        let g = game_for(root, "570", "Dota 2", Some(dir));
+        assert_eq!(
+            g.wait,
+            WaitSpec::Process { pattern: r"D:\SteamLibrary\steamapps\common\dota 2 beta\".into(), start_timeout_secs: 180 }
+        );
+        assert_eq!(g.launch, vec![r"c:/program files (x86)/steam\steam.exe", "steam://rungameid/570"]);
+    }
+
+    #[test]
+    fn parses_windows_library_paths() {
+        let text = "\"libraryfolders\"\n{\n\t\"0\"\n\t{\n\t\t\"path\"\t\t\"C:\\\\Program Files (x86)\\\\Steam\"\n\t}\n}";
+        assert_eq!(parse_library_folders(text).unwrap(), vec![PathBuf::from(r"C:\Program Files (x86)\Steam")]);
     }
 }

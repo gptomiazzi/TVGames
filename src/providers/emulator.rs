@@ -132,7 +132,7 @@ fn cover_for(dir: &Path, stem: &str) -> Option<ArtSource> {
         .map(ArtSource::File)
 }
 
-fn art_from_str(s: &str) -> ArtSource {
+pub fn art_from_str(s: &str) -> ArtSource {
     if s.starts_with("http://") || s.starts_with("https://") {
         ArtSource::Url(s.to_string())
     } else {
@@ -141,11 +141,19 @@ fn art_from_str(s: &str) -> ArtSource {
 }
 
 pub fn program_exists(program: &str) -> bool {
-    if program.contains('/') {
+    if program.contains('/') || (cfg!(windows) && program.contains('\\')) {
         return Path::new(program).exists();
     }
-    std::env::var_os("PATH")
-        .is_some_and(|paths| std::env::split_paths(&paths).any(|d| d.join(program).is_file()))
+    // Windows looks names up with each PATHEXT extension (`adb` → `adb.exe`).
+    let exts: Vec<String> = if cfg!(windows) {
+        let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+        std::iter::once(String::new()).chain(pathext.split(';').map(str::to_string)).collect()
+    } else {
+        vec![String::new()]
+    };
+    std::env::var_os("PATH").is_some_and(|paths| {
+        std::env::split_paths(&paths).any(|d| exts.iter().any(|e| d.join(format!("{program}{e}")).is_file()))
+    })
 }
 
 /// Stable, dependency-free hash for ROM ids (FNV-1a 64).
@@ -161,7 +169,7 @@ mod tests {
     fn emu_cfg(dir: &Path) -> EmulatorCfg {
         EmulatorCfg {
             name: "PlayStation".into(),
-            command: vec!["/bin/true".into()],
+            command: vec![TRUE.into()],
             frontend_args: vec!["-bigpicture".into()],
             rom_args: vec!["-fullscreen".into(), "--".into(), "{rom}".into()],
             rom_dirs: vec![dir.to_path_buf()],
@@ -170,6 +178,9 @@ mod tests {
             ..Default::default()
         }
     }
+
+    /// A program that exists on this OS (found through PATH on Windows).
+    const TRUE: &str = if cfg!(windows) { "cmd" } else { "/bin/true" };
 
     #[test]
     fn frontend_plus_roms_and_bin_with_cue_is_skipped() {
@@ -187,10 +198,10 @@ mod tests {
         assert_eq!(titles, vec!["PlayStation", "Game A (PlayStation)", "Lone (PlayStation)", "Game B (PlayStation)"]);
 
         let a = &out.games[1];
-        assert_eq!(a.launch, vec!["/bin/true".to_string(), "-fullscreen".into(), "--".into(), d.join("Game A.cue").display().to_string()]);
+        assert_eq!(a.launch, vec![TRUE.to_string(), "-fullscreen".into(), "--".into(), d.join("Game A.cue").display().to_string()]);
         assert_eq!(a.art, Some(ArtSource::File(d.join("covers/Game A.png"))));
         assert!(a.id.starts_with("emu:duck:"));
-        assert_eq!(out.games[0].launch, vec!["/bin/true", "-bigpicture"]);
+        assert_eq!(out.games[0].launch, vec![TRUE, "-bigpicture"]);
     }
 
     #[test]

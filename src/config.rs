@@ -20,6 +20,29 @@ pub struct Config {
     pub retroachievements: RetroAchievementsCfg,
     /// One entry per emulator; the key becomes part of the game id.
     pub emulators: BTreeMap<String, EmulatorCfg>,
+    /// Games outside any launcher, one entry per game (`[games.<key>]`).
+    pub games: BTreeMap<String, ManualGameCfg>,
+}
+
+/// A game started straight from its executable.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ManualGameCfg {
+    pub enabled: bool,
+    pub title: String,
+    pub exe: PathBuf,
+    pub args: Vec<String>,
+    /// Cover image: path or URL (e.g. the game's Steam `library_600x900` URL).
+    pub art: Option<String>,
+    /// Folder whose processes count as the game (default: the exe's folder).
+    /// Set it to the install root when a launcher exe starts another one.
+    pub wait_dir: Option<PathBuf>,
+}
+
+impl Default for ManualGameCfg {
+    fn default() -> Self {
+        Self { enabled: true, title: String::new(), exe: PathBuf::new(), args: Vec::new(), art: None, wait_dir: None }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,7 +79,8 @@ pub struct DisplayCfg {
 impl Default for DisplayCfg {
     fn default() -> Self {
         Self {
-            output: "HDMI-A-1".into(),
+            // Windows: GDI device name, as `tvgames doctor` lists them.
+            output: if cfg!(windows) { r"\\.\DISPLAY1".into() } else { "HDMI-A-1".into() },
             mode: "1920x1080@60".into(),
             make_primary: true,
             move_new_windows: true,
@@ -139,7 +163,7 @@ pub struct SteamCfg {
 
 impl Default for SteamCfg {
     fn default() -> Self {
-        Self { enabled: true, root: home().join(".local/share/Steam"), big_picture: true }
+        Self { enabled: true, root: default_steam_root(), big_picture: true }
     }
 }
 
@@ -156,8 +180,12 @@ impl Default for HeroicCfg {
     fn default() -> Self {
         Self {
             enabled: true,
-            config_dir: home().join(".config/heroic"),
-            binary: "/opt/Heroic/heroic".into(),
+            config_dir: appdata().join("heroic"),
+            binary: if cfg!(windows) {
+                local_appdata().join(r"Programs\heroic\Heroic.exe").display().to_string()
+            } else {
+                "/opt/Heroic/heroic".into()
+            },
         }
     }
 }
@@ -171,7 +199,7 @@ pub struct HydraCfg {
 
 impl Default for HydraCfg {
     fn default() -> Self {
-        Self { enabled: true, db_dir: home().join(".config/hydralauncher/hydra-db") }
+        Self { enabled: true, db_dir: appdata().join("hydralauncher").join("hydra-db") }
     }
 }
 
@@ -225,8 +253,96 @@ pub fn home() -> PathBuf {
     dirs::home_dir().expect("HOME not set")
 }
 
+/// `%APPDATA%` (Roaming) on Windows, `~/.config` on Linux.
+pub fn appdata() -> PathBuf {
+    dirs::config_dir().expect("no config dir")
+}
+
+/// `%LOCALAPPDATA%` on Windows.
+pub fn local_appdata() -> PathBuf {
+    dirs::data_local_dir().expect("no local data dir")
+}
+
+/// Steam's install folder: `~/.local/share/Steam`, or on Windows the
+/// `SteamPath` the client records in the registry.
+fn default_steam_root() -> PathBuf {
+    if !cfg!(windows) {
+        return home().join(".local/share/Steam");
+    }
+    reg_query(r"HKCU\Software\Valve\Steam", "SteamPath")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)\Steam"))
+}
+
+/// A registry value read with `reg query` (Windows only; `None` elsewhere).
+pub fn reg_query(key: &str, value: &str) -> Option<String> {
+    let out = std::process::Command::new("reg").args(["query", key, "/v", value]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_reg_query(&String::from_utf8_lossy(&out.stdout), value)
+}
+
+/// Data of the `    <value>    <type>    <data>` line of `reg query` output.
+/// DWORDs come back as `0x...` and are returned in decimal.
+pub fn parse_reg_query(text: &str, value: &str) -> Option<String> {
+    text.lines().find_map(|l| {
+        let mut parts = l.trim().splitn(3, "    ");
+        let (name, ty, data) = (parts.next()?, parts.next()?, parts.next()?.trim());
+        if !name.eq_ignore_ascii_case(value) {
+            return None;
+        }
+        Some(match (ty.trim(), data.strip_prefix("0x")) {
+            ("REG_DWORD", Some(hex)) => u32::from_str_radix(hex, 16).ok()?.to_string(),
+            _ => data.to_string(),
+        })
+    })
+}
+
+/// Where the default emulators live on this OS.
+struct EmulatorPaths {
+    pcsx2: Vec<String>,
+    duckstation: Vec<String>,
+    retroarch: Vec<String>,
+    cores: PathBuf,
+    core_ext: &'static str,
+    roms: PathBuf,
+}
+
+/// Folder of the official RetroArch Windows installer.
+pub const RETROARCH_WIN_DIR: &str = r"C:\RetroArch-Win64";
+
+impl EmulatorPaths {
+    fn for_this_os() -> Self {
+        if cfg!(windows) {
+            let ra = PathBuf::from(RETROARCH_WIN_DIR);
+            Self {
+                pcsx2: vec![r"C:\Program Files\PCSX2\pcsx2-qt.exe".into()],
+                duckstation: vec![local_appdata()
+                    .join(r"Programs\DuckStation\duckstation-qt-x64-ReleaseLTCG.exe")
+                    .display()
+                    .to_string()],
+                retroarch: vec![ra.join("retroarch.exe").display().to_string()],
+                cores: ra.join("cores"),
+                core_ext: "dll",
+                roms: home().join(r"Games\Roms"),
+            }
+        } else {
+            let flatpak = |app: &str| vec!["flatpak".to_string(), "run".into(), app.into()];
+            Self {
+                pcsx2: flatpak("net.pcsx2.PCSX2"),
+                duckstation: vec![home().join("Applications/duckstation.AppImage").display().to_string()],
+                retroarch: flatpak("org.libretro.RetroArch"),
+                cores: home().join(".var/app/org.libretro.RetroArch/config/retroarch/cores"),
+                core_ext: "so",
+                roms: PathBuf::from("/games/Roms"),
+            }
+        }
+    }
+}
+
 pub fn config_path() -> PathBuf {
-    dirs::config_dir().expect("no config dir").join("tvgames/config.toml")
+    dirs::config_dir().expect("no config dir").join("tvgames").join("config.toml")
 }
 
 pub fn cache_dir() -> PathBuf {
@@ -247,14 +363,17 @@ impl Config {
         toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
     }
 
-    /// Defaults plus the emulators found on this machine.
+    /// Defaults plus the usual emulator install of this OS (flatpak/AppImage on
+    /// Linux, the official installers' folders on Windows). Missing emulators
+    /// are only skipped by `scan`; fix `command` in config.toml if needed.
     pub fn with_default_emulators() -> Self {
         let mut cfg = Self::default();
+        let paths = EmulatorPaths::for_this_os();
         cfg.emulators.insert(
             "pcsx2".into(),
             EmulatorCfg {
                 name: "PlayStation 2".into(),
-                command: vec!["flatpak".into(), "run".into(), "net.pcsx2.PCSX2".into()],
+                command: paths.pcsx2.clone(),
                 frontend_args: vec!["-bigpicture".into(), "-fullscreen".into()],
                 rom_args: vec!["-fullscreen".into(), "-nogui".into(), "--".into(), "{rom}".into()],
                 extensions: ["iso", "chd", "cso", "zso", "gz", "cue", "bin", "elf"].map(String::from).to_vec(),
@@ -267,7 +386,7 @@ impl Config {
             "duckstation".into(),
             EmulatorCfg {
                 name: "PlayStation".into(),
-                command: vec![home().join("Applications/duckstation.AppImage").display().to_string()],
+                command: paths.duckstation.clone(),
                 frontend_args: vec!["-bigpicture".into(), "-fullscreen".into()],
                 rom_args: vec!["-fullscreen".into(), "-nogui".into(), "--".into(), "{rom}".into()],
                 extensions: ["cue", "chd", "pbp", "m3u", "iso", "bin", "ecm", "mds"].map(String::from).to_vec(),
@@ -276,10 +395,10 @@ impl Config {
                 ..Default::default()
             },
         );
-        let retroarch = || vec!["flatpak".to_string(), "run".into(), "org.libretro.RetroArch".into()];
-        let cores = home().join(".var/app/org.libretro.RetroArch/config/retroarch/cores");
+        let retroarch = || paths.retroarch.clone();
         let core_args = |core: &str| {
-            vec!["-f".to_string(), "-L".into(), cores.join(format!("{core}_libretro.so")).display().to_string(), "{rom}".into()]
+            let lib = paths.cores.join(format!("{core}_libretro.{}", paths.core_ext));
+            vec!["-f".to_string(), "-L".into(), lib.display().to_string(), "{rom}".into()]
         };
         cfg.emulators.insert(
             "retroarch".into(),
@@ -291,7 +410,7 @@ impl Config {
                 name: "Super Nintendo".into(),
                 command: retroarch(),
                 rom_args: core_args("snes9x"),
-                rom_dirs: vec!["/games/Roms/snes".into()],
+                rom_dirs: vec![paths.roms.join("snes")],
                 extensions: ["sfc", "smc", "fig", "swc", "bs", "zip", "7z"].map(String::from).to_vec(),
                 thumbnails: Some("Nintendo - Super Nintendo Entertainment System".into()),
                 platform: Some("snes".into()),
@@ -304,7 +423,7 @@ impl Config {
                 name: "Nintendo 64".into(),
                 command: retroarch(),
                 rom_args: core_args("mupen64plus_next"),
-                rom_dirs: vec!["/games/Roms/n64".into()],
+                rom_dirs: vec![paths.roms.join("n64")],
                 extensions: ["z64", "n64", "v64", "zip", "7z"].map(String::from).to_vec(),
                 thumbnails: Some("Nintendo - Nintendo 64".into()),
                 platform: Some("n64".into()),
@@ -320,9 +439,26 @@ impl Config {
         }
         let text = toml::to_string_pretty(self)?;
         std::fs::write(path, text)?;
-        // Contains the Sunshine password.
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        // Contains the Sunshine password. On Windows the profile folder
+        // (%APPDATA%) is already readable only by the user.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_reg_query_output() {
+        let out = "\r\nHKEY_CURRENT_USER\\Software\\Valve\\Steam\r\n    SteamPath    REG_SZ    c:/program files (x86)/steam\r\n    RunningAppID    REG_DWORD    0x23a\r\n\r\n";
+        assert_eq!(parse_reg_query(out, "SteamPath").as_deref(), Some("c:/program files (x86)/steam"));
+        assert_eq!(parse_reg_query(out, "RunningAppID").as_deref(), Some("570"));
+        assert_eq!(parse_reg_query(out, "Other"), None);
     }
 }

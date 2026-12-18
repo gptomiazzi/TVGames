@@ -125,7 +125,7 @@ fn spawn_cheevos_refresher(cfg: Config) {
 fn library(cfg: &Config) -> Result<Library> {
     let ra = cheevos::load_cache();
     let apps = Sunshine::new(&cfg.sunshine)?.apps()?;
-    let ids = sunshine::app_ids(&apps, Path::new(sunshine::ASSETS_DIR));
+    let ids = sunshine::app_ids(&apps, &sunshine::assets_dir());
     let cache = std::fs::read_to_string(cache_dir().join("library.json")).context("library cache (run tvgames sync)")?;
     let games: HashMap<String, Game> =
         serde_json::from_str::<Vec<Game>>(&cache)?.into_iter().map(|g| (g.id.clone(), g)).collect();

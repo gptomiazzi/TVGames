@@ -16,7 +16,7 @@ no PC e é transmitido para a TV com o controle Bluetooth da TV.
 
 ```sh
 cargo install --path .
-tvgames init                 # cria ~/.config/tvgames/config.toml (permissão 600)
+tvgames init                 # cria ~/.config/tvgames/config.toml (permissão 600; Windows: %APPDATA%)
 tvgames scan                 # lista jogos encontrados e os ignorados (com motivo)
 tvgames sync                 # capas + publica/atualiza os apps no Sunshine
 tvgames serve                # API para o app da TV (porta 47900); ver systemd abaixo
@@ -31,8 +31,19 @@ Usados pelo Sunshine (configurados pelo `sync` em cada app):
 - `tvgames session start|stop`: tela de stream como principal, script KWin que leva
   janelas novas para ela e atalho **Select + Start (segurar 1 s)** para sair.
 
-Fontes de jogos (`src/providers/`): Steam, Heroic (sideload/Epic), Hydra e emuladores por
-configuração (`[emulators.<nome>]` no `config.toml`, sem recompilar). PS1/PS2 numa mesma
+Fontes de jogos (`src/providers/`): Steam, Heroic (sideload/Epic), Hydra, emuladores por
+configuração (`[emulators.<nome>]` no `config.toml`, sem recompilar) e jogos avulsos, direto
+pelo executável:
+
+```toml
+[games.until-dawn]
+title = "Until Dawn"
+exe = 'S:\Until Dawn\Windows\Bates\Binaries\Win64\Bates-Win64-Shipping.exe'
+art = "https://shared.steamstatic.com/store_item_assets/steam/apps/2172010/library_600x900_2x.jpg"
+wait_dir = 'S:\Until Dawn\Windows'   # opcional; padrão: a pasta do exe
+```
+
+O jogo conta como aberto enquanto houver processo rodando de `wait_dir`. PS1/PS2 numa mesma
 pasta são separados lendo o `SYSTEM.CNF` do disco. Capas: cache da Steam, Heroic,
 libretro-thumbnails (com busca aproximada) e SteamGridDB opcional.
 
@@ -45,6 +56,46 @@ ExecStart=%h/.cargo/bin/tvgames serve --bind 0.0.0.0:47900
 Restart=on-failure
 [Install]
 WantedBy=default.target
+```
+
+### Windows
+
+O `tvgames` também roda num PC Windows (Linux continua suportado). Diferenças:
+
+- **Config e cache:** `%APPDATA%\tvgames\config.toml` e `%LOCALAPPDATA%\tvgames\`
+  (log em `tvgames.log`). A pasta do perfil já é só do usuário; não há `chmod 600`.
+- **Tela:** quem troca a tela no Windows é o próprio Sunshine (Configuration →
+  Audio/Video → *Display device*: ativar a tela, torná-la principal, resolução e
+  reverter ao sair). `session start|stop` não mexem no layout; `tvgames doctor` lista as
+  telas (`\\.\DISPLAY1`, …). `display.mode`, `make_primary` e `move_new_windows` são
+  ignorados.
+- **Sair com o controle:** o atalho lê os controles por XInput (os do Sunshine são
+  Xbox 360 virtuais). XInput não dá o nome do controle, então `device_match` é ignorado
+  e qualquer controle conta; `guide` não funciona.
+- **Encerrar o jogo:** o Sunshine encerra o `launch` sem aviso. O que ficou rodando fora
+  dele (jogo da Steam, Big Picture) é fechado pelo `session stop`: primeiro pede para
+  fechar a janela e, depois de 10 s, força.
+- **Steam:** acha a pasta pelo registro (`SteamPath`), abre com `steam.exe` e acompanha
+  o jogo pelos processos que rodam da pasta de instalação dele.
+- **Hydra:** jogos `.exe` rodam direto (sem Proton). **Heroic:** `%APPDATA%\heroic` e
+  `%LOCALAPPDATA%\Programs\heroic\Heroic.exe`.
+- **Emuladores (padrão do `init`):** PCSX2 em `C:\Program Files\PCSX2`, DuckStation em
+  `%LOCALAPPDATA%\Programs\DuckStation`, RetroArch em `C:\RetroArch-Win64` (cores
+  `.dll`), ROMs em `%USERPROFILE%\Games\Roms\<sistema>`. Mude `command`/`rom_dirs` no
+  `config.toml` se estiverem em outro lugar.
+- **RetroAchievements:** `cheevos login/apply` configura RetroArch e PCSX2; no DuckStation
+  faça o login pelo próprio emulador.
+
+Servidor da API ao entrar no Windows, sem janela (Agendador de Tarefas):
+
+```powershell
+schtasks /create /tn tvgames-serve /sc onlogon /rl limited /tr "conhost.exe --headless %USERPROFILE%\.cargo\bin\tvgames.exe serve --bind 0.0.0.0:47900"
+```
+
+E libere a porta na rede privada (PowerShell como administrador):
+
+```powershell
+New-NetFirewallRule -DisplayName "tvgames serve" -Direction Inbound -Protocol TCP -LocalPort 47900 -Action Allow -Profile Private
 ```
 
 ## `tv-app`

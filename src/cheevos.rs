@@ -299,7 +299,8 @@ pub fn apply_to_emulators(cfg: &RetroAchievementsCfg) -> Result<Vec<String>> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs().to_string();
     let mut report = Vec::new();
 
-    let ra = home().join(".var/app/org.libretro.RetroArch/config/retroarch/retroarch.cfg");
+    let paths = EmulatorConfigs::for_this_os();
+    let ra = paths.retroarch;
     report.push(apply_one("RetroArch", "retroarch", &ra, |p| {
         set_retroarch_cfg(
             p,
@@ -313,25 +314,31 @@ pub fn apply_to_emulators(cfg: &RetroAchievementsCfg) -> Result<Vec<String>> {
         )
     }));
 
-    let duck = home().join(".local/share/duckstation/settings.ini");
+    // The token is encrypted with a machine key: /etc/machine-id on Linux. The
+    // Windows key (registry MachineGuid) is not reproduced here yet.
+    let duck = paths.duckstation;
     let machine_id = std::fs::read("/etc/machine-id").unwrap_or_default();
     let encrypted = duckstation_token(&cfg.token, &cfg.username, &machine_id);
-    report.push(apply_one("DuckStation", "duckstation", &duck, |p| {
-        set_ini(
-            p,
-            "Cheevos",
-            &[
-                ("Enabled", "true"),
-                ("Username", &cfg.username),
-                ("Token", &encrypted),
-                ("LoginTimestamp", &now),
-                ("ChallengeMode", hardcore),
-            ],
-        )
-    }));
+    if cfg!(windows) {
+        report.push("DuckStation: faça login em Configurações > Conquistas do próprio DuckStation".into());
+    } else {
+        report.push(apply_one("DuckStation", "duckstation", &duck, |p| {
+            set_ini(
+                p,
+                "Cheevos",
+                &[
+                    ("Enabled", "true"),
+                    ("Username", &cfg.username),
+                    ("Token", &encrypted),
+                    ("LoginTimestamp", &now),
+                    ("ChallengeMode", hardcore),
+                ],
+            )
+        }));
+    }
 
     // PCSX2 moves a plain Token from PCSX2.ini into its secrets store on start.
-    let pcsx2 = home().join(".var/app/net.pcsx2.PCSX2/config/PCSX2/inis/PCSX2.ini");
+    let pcsx2 = paths.pcsx2;
     report.push(apply_one("PCSX2", "pcsx2-qt", &pcsx2, |p| {
         set_ini(
             p,
@@ -346,6 +353,40 @@ pub fn apply_to_emulators(cfg: &RetroAchievementsCfg) -> Result<Vec<String>> {
         )
     }));
     Ok(report)
+}
+
+/// Config files of the default emulators (see `config::EmulatorPaths`).
+struct EmulatorConfigs {
+    retroarch: PathBuf,
+    duckstation: PathBuf,
+    pcsx2: PathBuf,
+}
+
+impl EmulatorConfigs {
+    fn for_this_os() -> Self {
+        if cfg!(windows) {
+            // RetroArch keeps its config next to the exe; PCSX2's installer uses Documents.
+            let first = |c: &[PathBuf]| c.iter().find(|p| p.exists()).unwrap_or(&c[0]).clone();
+            let docs = dirs::document_dir().unwrap_or_else(|| home().join("Documents"));
+            Self {
+                retroarch: first(&[
+                    Path::new(crate::config::RETROARCH_WIN_DIR).join("retroarch.cfg"),
+                    crate::config::appdata().join(r"RetroArch\retroarch.cfg"),
+                ]),
+                duckstation: first(&[
+                    crate::config::local_appdata().join(r"DuckStation\settings.ini"),
+                    docs.join(r"DuckStation\settings.ini"),
+                ]),
+                pcsx2: first(&[docs.join(r"PCSX2\inis\PCSX2.ini"), crate::config::appdata().join(r"PCSX2\inis\PCSX2.ini")]),
+            }
+        } else {
+            Self {
+                retroarch: home().join(".var/app/org.libretro.RetroArch/config/retroarch/retroarch.cfg"),
+                duckstation: home().join(".local/share/duckstation/settings.ini"),
+                pcsx2: home().join(".var/app/net.pcsx2.PCSX2/config/PCSX2/inis/PCSX2.ini"),
+            }
+        }
+    }
 }
 
 fn apply_one(name: &str, process: &str, path: &Path, write: impl Fn(&Path) -> Result<()>) -> String {

@@ -1,6 +1,7 @@
 //! Game sources. Each launcher is one module implementing [`Provider`].
 //! To add a launcher: create a module, implement the trait, add it to [`registry`].
 //! Emulators need no code: they are configured in `config.toml` (`[emulators.<key>]`).
+//! Games outside any launcher too: `[games.<key>]` (see [`manual`]).
 
 use crate::config::Config;
 use crate::model::Discovery;
@@ -10,6 +11,7 @@ pub mod disc;
 pub mod emulator;
 pub mod heroic;
 pub mod hydra;
+pub mod manual;
 pub mod steam;
 
 pub trait Provider {
@@ -23,6 +25,7 @@ pub fn registry() -> Vec<Box<dyn Provider>> {
         Box::new(heroic::Heroic),
         Box::new(hydra::Hydra),
         Box::new(emulator::Emulators),
+        Box::new(manual::Manual),
     ]
 }
 
