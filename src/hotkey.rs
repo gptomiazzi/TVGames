@@ -9,6 +9,9 @@
 //! Linux reads the evdev devices whose name contains `device_match`. Windows
 //! polls XInput (Sunshine's pads are virtual Xbox 360 controllers there):
 //! XInput has no device names, so any pad counts, and `guide` is not reported.
+//! Windows also reads DualSense / DualSense Edge pads connected straight to the PC
+//! (USB or Bluetooth) over HID, read-only, so a game keeps all their features
+//! (adaptive triggers, haptics) while the stream only carries video and audio.
 
 use crate::config::{cache_dir, Config};
 use crate::sunshine::Sunshine;
@@ -177,6 +180,14 @@ pub fn watch(cfg: &Config) -> Result<()> {
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&stop))?;
 
     let pads: Pads = Arc::default();
+    #[cfg(windows)]
+    let mut hid = {
+        // Only DualSense pads are listed, in `scan_dualsense`.
+        hidapi::HidApi::disable_device_discovery();
+        hidapi::HidApi::new()
+    }
+    .inspect_err(|e| eprintln!("tvgames: hotkey without DualSense support: {e}"))
+    .ok();
     let mut last_scan: Option<Instant> = None;
     eprintln!("tvgames: hotkey watcher waiting for {:?} held {hold:?}", cfg.hotkey.buttons);
 
@@ -198,7 +209,10 @@ pub fn watch(cfg: &Config) -> Result<()> {
         }
         #[cfg(windows)]
         {
-            let _ = &mut last_scan;
+            if last_scan.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+                last_scan = Some(Instant::now());
+                scan_dualsense(&mut hid, &pads, &combo);
+            }
             poll_xinput(&pads, &combo);
         }
         let triggered = pads
@@ -264,12 +278,122 @@ fn apply_buttons(pad: &mut PadState, combo: &HashSet<u16>, mask: u16, now: Insta
     let table = XINPUT_BUTTONS;
     #[cfg(not(windows))]
     let table: [(u16, u16); 2] = [(0x0020, 0x13a), (0x0010, 0x13b)];
-    for (bit, code) in table {
-        let down = mask & bit != 0;
-        // Re-pressing a held key keeps its start time; only changes matter.
+    apply_down(pad, combo, table.into_iter().map(|(bit, code)| (code, mask & bit != 0)), now);
+}
+
+/// Applies the (code, held) state of each button. Only changes count, so reading a
+/// held button again keeps its start time.
+fn apply_down(
+    pad: &mut PadState,
+    combo: &HashSet<u16>,
+    buttons: impl IntoIterator<Item = (u16, bool)>,
+    now: Instant,
+) {
+    for (code, down) in buttons {
         if down != pad.pressed.contains(&code) {
             apply_key(pad, combo, code, i32::from(down), now);
         }
+    }
+}
+
+#[cfg(windows)]
+const SONY_VID: u16 = 0x054c;
+/// DualSense, DualSense Edge.
+#[cfg(windows)]
+const DUALSENSE_PIDS: [u16; 2] = [0x0ce6, 0x0df2];
+
+/// (index into the 3 button bytes, bit, evdev code).
+const DUALSENSE_BUTTONS: [(usize, u8, u16); 11] = [
+    (0, 0x20, 0x130), // Cross
+    (0, 0x40, 0x131), // Circle
+    (0, 0x10, 0x133), // Square
+    (0, 0x80, 0x134), // Triangle
+    (1, 0x01, 0x136), // L1
+    (1, 0x02, 0x137), // R1
+    (1, 0x10, 0x13a), // Create
+    (1, 0x20, 0x13b), // Options
+    (1, 0x40, 0x13d), // L3
+    (1, 0x80, 0x13e), // R3
+    (2, 0x01, 0x13c), // PS
+];
+
+/// The three button bytes of a DualSense input report, if it is one: report 0x01
+/// over USB, 0x31 over Bluetooth (full mode, one extra leading byte) and 0x01 over
+/// Bluetooth (simple mode, until a game turns on the full one: DS4-like layout).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn dualsense_button_bytes(report: &[u8], bluetooth: bool) -> Option<[u8; 3]> {
+    let start = match (report.first()?, bluetooth) {
+        (0x31, _) => 9,
+        (0x01, false) => 8,
+        (0x01, true) => 5,
+        _ => return None,
+    };
+    report.get(start..start + 3)?.try_into().ok()
+}
+
+/// (code, held) for every DualSense button.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn dualsense_buttons(bytes: [u8; 3]) -> impl Iterator<Item = (u16, bool)> {
+    DUALSENSE_BUTTONS.into_iter().map(move |(i, bit, code)| (code, bytes[i] & bit != 0))
+}
+
+/// Opens every DualSense not read yet and reads it on its own thread.
+#[cfg(windows)]
+fn scan_dualsense(hid: &mut Option<hidapi::HidApi>, pads: &Pads, combo: &Arc<HashSet<u16>>) {
+    let Some(api) = hid else { return };
+    let listed = api
+        .reset_devices()
+        .and_then(|()| DUALSENSE_PIDS.iter().try_for_each(|&pid| api.add_devices(SONY_VID, pid)));
+    if let Err(e) = listed {
+        eprintln!("tvgames: hotkey could not list HID devices: {e}");
+        return;
+    }
+    let found: Vec<_> = api
+        .device_list()
+        // The gamepad collection (Generic Desktop / Game Pad).
+        .filter(|d| d.usage_page() == 0x01 && d.usage() == 0x05)
+        .map(|d| (d.path().to_owned(), matches!(d.bus_type(), hidapi::BusType::Bluetooth)))
+        .collect();
+    for (path, bluetooth) in found {
+        let key = PathBuf::from(format!("dualsense:{}", path.to_string_lossy()));
+        if pads.lock().unwrap().contains_key(&key) {
+            continue;
+        }
+        // Read-only: nothing is written, so the pad's mode and the game's effects stay.
+        let dev = match api.open_path(&path) {
+            Ok(dev) => dev,
+            Err(e) => {
+                eprintln!("tvgames: hotkey could not open a DualSense: {e}");
+                continue;
+            }
+        };
+        pads.lock().unwrap().insert(key.clone(), PadState::default());
+        let bus = if bluetooth { "Bluetooth" } else { "USB" };
+        eprintln!("tvgames: hotkey watching a DualSense ({bus})");
+        let (pads, combo) = (Arc::clone(pads), Arc::clone(combo));
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 128];
+            let res = loop {
+                match dev.read_timeout(&mut buf, 1000) {
+                    Ok(n) => {
+                        let Some(bytes) = dualsense_button_bytes(&buf[..n], bluetooth) else {
+                            continue;
+                        };
+                        let mut map = pads.lock().unwrap();
+                        let Some(pad) = map.get_mut(&key) else {
+                            break Ok(());
+                        };
+                        apply_down(pad, &combo, dualsense_buttons(bytes), Instant::now());
+                    }
+                    Err(e) => break Err(e),
+                }
+            };
+            // Disconnected or turned off: forget it so a reconnect is picked up.
+            pads.lock().unwrap().remove(&key);
+            if let Err(e) = res {
+                eprintln!("tvgames: hotkey lost a DualSense ({bus}): {e}");
+            }
+        });
     }
 }
 
@@ -360,6 +484,51 @@ mod tests {
         assert_eq!(s.combo_since, Some(t0));
         apply_buttons(&mut s, &c, 0x0010, t0);
         assert!(s.combo_since.is_none());
+    }
+
+    #[test]
+    fn dualsense_reports_by_transport() {
+        // D-pad released (8) in the low nibble, Create + Options held.
+        let held = [0x08, 0x30, 0x00];
+        let mut usb = vec![0u8; 64];
+        usb[0] = 0x01;
+        usb[8..11].copy_from_slice(&held);
+        assert_eq!(dualsense_button_bytes(&usb, false), Some(held));
+        let mut bt_full = vec![0u8; 78];
+        bt_full[0] = 0x31;
+        bt_full[9..12].copy_from_slice(&held);
+        assert_eq!(dualsense_button_bytes(&bt_full, true), Some(held));
+        let bt_simple = [0x01, 0x80, 0x80, 0x80, 0x80, 0x08, 0x30, 0x00, 0, 0];
+        assert_eq!(dualsense_button_bytes(&bt_simple, true), Some(held));
+        // Other reports and short reads are ignored.
+        assert_eq!(dualsense_button_bytes(&[0x05, 1, 2, 3], false), None);
+        assert_eq!(dualsense_button_bytes(&[0x01, 0, 0], false), None);
+        assert_eq!(dualsense_button_bytes(&[], false), None);
+    }
+
+    #[test]
+    fn dualsense_create_options_drive_the_combo() {
+        let c = combo();
+        let mut s = PadState::default();
+        let t0 = Instant::now();
+        apply_down(&mut s, &c, dualsense_buttons([0x28, 0x10, 0x00]), t0); // Cross + Create
+        assert!(s.combo_since.is_none());
+        apply_down(&mut s, &c, dualsense_buttons([0x08, 0x30, 0x00]), t0); // Create + Options
+        assert_eq!(s.combo_since, Some(t0));
+        let later = t0 + Duration::from_millis(50);
+        apply_down(&mut s, &c, dualsense_buttons([0x08, 0x30, 0x00]), later);
+        assert_eq!(s.combo_since, Some(t0));
+        apply_down(&mut s, &c, dualsense_buttons([0x08, 0x20, 0x00]), t0); // Create released
+        assert!(s.combo_since.is_none());
+    }
+
+    #[test]
+    fn dualsense_ps_is_guide() {
+        let guide: HashSet<u16> = [0x13c].into_iter().collect();
+        let mut s = PadState::default();
+        let t0 = Instant::now();
+        apply_down(&mut s, &guide, dualsense_buttons([0x08, 0x00, 0x01]), t0);
+        assert_eq!(s.combo_since, Some(t0));
     }
 
     #[test]

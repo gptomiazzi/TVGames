@@ -60,6 +60,18 @@ WantedBy=default.target
 
 ### Windows
 
+**Setup rápido:** na pasta do repositório, rode
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\setup.ps1
+```
+
+Ele confere e oferece instalar o Sunshine, as ferramentas de compilação C++ e o Rust (pelo
+`winget`), compila e instala o `tvgames`, cria a config com o usuário e a senha do Sunshine,
+agenda a API para a TV, libera a porta no firewall (pede administrador só para isso), roda
+`doctor`, `scan` e, se você quiser, `sync`. Pode rodar de novo: o que já está pronto é pulado.
+Com `-Verificar` ele só mostra o que falta, sem mudar nada. Os passos manuais estão abaixo.
+
 O `tvgames` também roda num PC Windows (Linux continua suportado). Diferenças:
 
 - **Config e cache:** `%APPDATA%\tvgames\config.toml` e `%LOCALAPPDATA%\tvgames\`
@@ -71,7 +83,11 @@ O `tvgames` também roda num PC Windows (Linux continua suportado). Diferenças:
   ignorados.
 - **Sair com o controle:** o atalho lê os controles por XInput (os do Sunshine são
   Xbox 360 virtuais). XInput não dá o nome do controle, então `device_match` é ignorado
-  e qualquer controle conta; `guide` não funciona.
+  e qualquer controle conta; `guide` não funciona nesses controles.
+- **DualSense direto no PC:** para ter gatilhos adaptativos e vibração háptica, pareie o
+  DualSense (ou DualSense Edge) no PC, por USB ou Bluetooth, e não na TV. O stream leva só
+  imagem e som, e o jogo vê o controle de verdade. O atalho também lê esses controles, por
+  HID e só leitura: Create + Options valem como Select + Start, e o PS vale como `guide`.
 - **Encerrar o jogo:** o Sunshine encerra o `launch` sem aviso. O que ficou rodando fora
   dele (jogo da Steam, Big Picture) é fechado pelo `session stop`: primeiro pede para
   fechar a janela e, depois de 10 s, força.

@@ -30,6 +30,9 @@ struct Cli {
 enum Cmd {
     /// Cria ~/.config/tvgames/config.toml (não sobrescreve um existente).
     Init {
+        /// Usuário do web UI do Sunshine (o criado no primeiro acesso a https://localhost:47990).
+        #[arg(long)]
+        sunshine_user: Option<String>,
         /// Senha do web UI do Sunshine (ou variável TVGAMES_SUNSHINE_PASSWORD).
         #[arg(long, env = "TVGAMES_SUNSHINE_PASSWORD", hide_env_values = true)]
         sunshine_password: Option<String>,
@@ -172,7 +175,7 @@ fn utc_now() -> String {
 
 fn run(cli: Cli) -> Result<()> {
     match cli.cmd {
-        Cmd::Init { sunshine_password } => init(sunshine_password),
+        Cmd::Init { sunshine_user, sunshine_password } => init(sunshine_user, sunshine_password),
         Cmd::Scan { json } => scan(&Config::load()?, json),
         Cmd::Sync { dry_run } => sync(&Config::load()?, dry_run),
         Cmd::Launch { id } => {
@@ -206,12 +209,15 @@ fn run(cli: Cli) -> Result<()> {
     }
 }
 
-fn init(password: Option<String>) -> Result<()> {
+fn init(user: Option<String>, password: Option<String>) -> Result<()> {
     let path = config_path();
     if path.exists() {
         bail!("{} já existe; edite-o diretamente", path.display());
     }
     let mut cfg = Config::with_default_emulators();
+    if let Some(user) = user {
+        cfg.sunshine.username = user;
+    }
     cfg.sunshine.password = password.unwrap_or_default();
     cfg.save(&path)?;
     println!("config criada em {} (permissão 600)", path.display());
