@@ -1,6 +1,6 @@
 //! `~/.config/tvgames/config.toml`.
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Config {
-    pub sunshine: SunshineCfg,
+    /// Streaming hosts. Each one with a password is used; both may be.
+    pub sunshine: ServerCfg,
+    pub apollo: Option<ServerCfg>,
     pub display: DisplayCfg,
     pub tv: TvCfg,
     pub library: LibraryCfg,
@@ -45,15 +47,41 @@ impl Default for ManualGameCfg {
     }
 }
 
+/// Streaming host. Apollo is a Sunshine fork with its own login and app API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Server {
+    Sunshine,
+    Apollo,
+}
+
+impl Server {
+    pub fn name(self) -> &'static str {
+        match self {
+            Server::Sunshine => "Sunshine",
+            Server::Apollo => "Apollo",
+        }
+    }
+
+    /// Its section in config.toml.
+    pub fn section(self) -> &'static str {
+        match self {
+            Server::Sunshine => "[sunshine]",
+            Server::Apollo => "[apollo]",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
-pub struct SunshineCfg {
+pub struct ServerCfg {
+    /// Web UI address: the server's `port` + 1.
     pub url: String,
     pub username: String,
     pub password: String,
 }
 
-impl Default for SunshineCfg {
+impl Default for ServerCfg {
     fn default() -> Self {
         Self {
             url: "https://localhost:47990".into(),
@@ -93,11 +121,13 @@ impl Default for DisplayCfg {
 pub struct TvCfg {
     /// `adb -s` serial of the TV.
     pub adb_serial: String,
+    /// Streaming host the TV app plays from (default: Sunshine when set up, else Apollo).
+    pub server: Option<Server>,
 }
 
 impl Default for TvCfg {
     fn default() -> Self {
-        Self { adb_serial: "192.168.50.149:5555".into() }
+        Self { adb_serial: "192.168.50.149:5555".into(), server: None }
     }
 }
 
@@ -118,7 +148,8 @@ pub struct RetroAchievementsCfg {
 pub struct HotkeyCfg {
     /// Close the running app when `buttons` are held together on the TV controller.
     pub enabled: bool,
-    /// Button names: a b x y lb rb select start guide l3 r3.
+    /// Button names: a b x y l1 r1 l2 r2 l3 r3 select start guide. DualSense's
+    /// Create is `select`, Options is `start` and PS is `guide`.
     pub buttons: Vec<String>,
     pub hold_ms: u64,
     /// Only gamepads whose name contains this (Sunshine's virtual pads).
@@ -129,8 +160,8 @@ impl Default for HotkeyCfg {
     fn default() -> Self {
         Self {
             enabled: true,
-            buttons: vec!["select".into(), "start".into()],
-            hold_ms: 1000,
+            buttons: ["select", "start", "l1", "r1"].map(String::from).to_vec(),
+            hold_ms: 500,
             device_match: "Sunshine".into(),
         }
     }
@@ -350,6 +381,31 @@ pub fn cache_dir() -> PathBuf {
 }
 
 impl Config {
+    /// The section of `server`, if it is set up (has a password).
+    pub fn server(&self, server: Server) -> Option<&ServerCfg> {
+        let cfg = match server {
+            Server::Sunshine => Some(&self.sunshine),
+            Server::Apollo => self.apollo.as_ref(),
+        };
+        cfg.filter(|c| !c.password.is_empty())
+    }
+
+    /// Every streaming host set up, or just `only`. Never empty.
+    pub fn servers(&self, only: Option<Server>) -> Result<Vec<Server>> {
+        if let Some(server) = only {
+            if self.server(server).is_none() {
+                bail!("preencha a seção {} (com password) no config.toml", server.section());
+            }
+            return Ok(vec![server]);
+        }
+        let all: Vec<_> =
+            [Server::Sunshine, Server::Apollo].into_iter().filter(|s| self.server(*s).is_some()).collect();
+        if all.is_empty() {
+            bail!("nenhum servidor no config.toml: preencha password em [sunshine] ou [apollo]");
+        }
+        Ok(all)
+    }
+
     pub fn load() -> Result<Self> {
         Self::load_from(&config_path())
     }
@@ -453,6 +509,23 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn servers_are_the_sections_with_a_password() {
+        let read = |t: &str| toml::from_str::<Config>(t).unwrap();
+        let (sun, apo) = ("[sunshine]\npassword = 'a'\n", "[apollo]\nurl = 'https://localhost:48981'\npassword = 'b'\n");
+        assert_eq!(read(sun).servers(None).unwrap(), [Server::Sunshine]);
+        assert_eq!(read(apo).servers(None).unwrap(), [Server::Apollo]);
+        let both = read(&format!("{sun}{apo}"));
+        assert_eq!(both.servers(None).unwrap(), [Server::Sunshine, Server::Apollo]);
+        assert_eq!(both.servers(Some(Server::Apollo)).unwrap(), [Server::Apollo]);
+        assert_eq!(both.server(Server::Apollo).unwrap().url, "https://localhost:48981");
+        assert!(read(sun).servers(Some(Server::Apollo)).is_err());
+        assert!(read("").servers(None).is_err());
+        // Saving a config without Apollo does not add an empty section.
+        assert!(!toml::to_string_pretty(&read(sun)).unwrap().contains("apollo"));
+        assert_eq!(read("[tv]\nserver = 'apollo'").tv.server, Some(Server::Apollo));
+    }
 
     #[test]
     fn parses_reg_query_output() {

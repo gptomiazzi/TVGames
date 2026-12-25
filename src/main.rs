@@ -20,7 +20,7 @@ use model::Game;
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(version, about = "Publica jogos/emuladores do PC no Sunshine para jogar na TV via Moonlight")]
+#[command(version, about = "Publica jogos/emuladores do PC no Sunshine ou Apollo para jogar na TV via Moonlight")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -30,10 +30,16 @@ struct Cli {
 enum Cmd {
     /// Cria ~/.config/tvgames/config.toml (não sobrescreve um existente).
     Init {
-        /// Usuário do web UI do Sunshine (o criado no primeiro acesso a https://localhost:47990).
+        /// Servidor a configurar (o outro pode ser acrescentado depois no config.toml).
+        #[arg(long, value_enum, default_value = "sunshine")]
+        server: config::Server,
+        /// Endereço do web UI (padrão: https://localhost:47990).
+        #[arg(long)]
+        url: Option<String>,
+        /// Usuário do web UI do Sunshine/Apollo (o criado no primeiro acesso a https://localhost:47990).
         #[arg(long)]
         sunshine_user: Option<String>,
-        /// Senha do web UI do Sunshine (ou variável TVGAMES_SUNSHINE_PASSWORD).
+        /// Senha do web UI do Sunshine/Apollo (ou variável TVGAMES_SUNSHINE_PASSWORD).
         #[arg(long, env = "TVGAMES_SUNSHINE_PASSWORD", hide_env_values = true)]
         sunshine_password: Option<String>,
     },
@@ -42,11 +48,14 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Descobre os jogos, gera capas e publica no Sunshine.
+    /// Descobre os jogos, gera capas e publica no Sunshine/Apollo.
     Sync {
-        /// Mostra o que seria publicado sem alterar o Sunshine.
+        /// Mostra o que seria publicado sem alterar o servidor.
         #[arg(long)]
         dry_run: bool,
+        /// Publica só neste servidor (padrão: todos os que estão no config.toml).
+        #[arg(long, value_enum)]
+        server: Option<config::Server>,
     },
     /// Lança um jogo e bloqueia até ele fechar (usado pelo Sunshine).
     Launch { id: String },
@@ -129,7 +138,9 @@ fn main() -> Result<()> {
 /// `~/.cache/tvgames/tvgames.log`.
 fn log_to_file_when_headless() {
     use std::io::IsTerminal;
-    if std::io::stderr().is_terminal() {
+    // On Windows the servers give their commands a hidden console: a terminal nobody sees.
+    let from_server = ["APOLLO_APP_ID", "SUNSHINE_APP_ID"].iter().any(|v| std::env::var_os(v).is_some());
+    if std::io::stderr().is_terminal() && !from_server {
         return;
     }
     let path = cache_dir().join("tvgames.log");
@@ -175,9 +186,9 @@ fn utc_now() -> String {
 
 fn run(cli: Cli) -> Result<()> {
     match cli.cmd {
-        Cmd::Init { sunshine_user, sunshine_password } => init(sunshine_user, sunshine_password),
+        Cmd::Init { server, url, sunshine_user, sunshine_password } => init(server, url, sunshine_user, sunshine_password),
         Cmd::Scan { json } => scan(&Config::load()?, json),
-        Cmd::Sync { dry_run } => sync(&Config::load()?, dry_run),
+        Cmd::Sync { dry_run, server } => sync(&Config::load()?, dry_run, server),
         Cmd::Launch { id } => {
             let cfg = Config::load()?;
             let game = find_game(&cfg, &id)?;
@@ -209,20 +220,28 @@ fn run(cli: Cli) -> Result<()> {
     }
 }
 
-fn init(user: Option<String>, password: Option<String>) -> Result<()> {
+fn init(server: config::Server, url: Option<String>, user: Option<String>, password: Option<String>) -> Result<()> {
     let path = config_path();
     if path.exists() {
         bail!("{} já existe; edite-o diretamente", path.display());
     }
     let mut cfg = Config::with_default_emulators();
-    if let Some(user) = user {
-        cfg.sunshine.username = user;
+    let mut target = config::ServerCfg::default();
+    if let Some(url) = url {
+        target.url = url;
     }
-    cfg.sunshine.password = password.unwrap_or_default();
+    if let Some(user) = user {
+        target.username = user;
+    }
+    target.password = password.unwrap_or_default();
+    match server {
+        config::Server::Sunshine => cfg.sunshine = target,
+        config::Server::Apollo => cfg.apollo = Some(target),
+    }
     cfg.save(&path)?;
     println!("config criada em {} (permissão 600)", path.display());
-    if cfg.sunshine.password.is_empty() {
-        println!("aviso: preencha sunshine.password antes de rodar `tvgames sync`");
+    if cfg.server(server).is_none() {
+        println!("aviso: preencha password em {} antes de rodar `tvgames sync`", server.section());
     }
     Ok(())
 }
@@ -250,7 +269,7 @@ fn scan(cfg: &Config, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn sync(cfg: &Config, dry_run: bool) -> Result<()> {
+fn sync(cfg: &Config, dry_run: bool, only: Option<config::Server>) -> Result<()> {
     let mut d = providers::discover_all(cfg);
     // Moonlight/the TV app address apps by name: names must be unique.
     let mut seen = std::collections::HashMap::<String, usize>::new();
@@ -261,7 +280,14 @@ fn sync(cfg: &Config, dry_run: bool) -> Result<()> {
             g.title = format!("{} #{}", g.title, n);
         }
     }
-    let exe = std::env::current_exe()?.canonicalize()?;
+    let mut exe = std::env::current_exe()?.canonicalize()?;
+    if cfg!(windows) {
+        // The one without a console (see src/bin/tvgamesw.rs).
+        exe.set_file_name("tvgamesw.exe");
+        if !exe.exists() {
+            bail!("falta {}; instale com `cargo install --path .`", exe.display());
+        }
+    }
     if exe.components().any(|c| c.as_os_str() == "target") {
         eprintln!("aviso: publicando com um binário de build ({}); prefira `cargo install --path .`", exe.display());
     }
@@ -278,19 +304,29 @@ fn sync(cfg: &Config, dry_run: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&apps)?);
         return Ok(());
     }
+    let servers = cfg.servers(only)?;
     // `launch` resolves ids from this cache instead of rescanning every time.
     std::fs::create_dir_all(cache_dir())?;
     std::fs::write(library_cache(), serde_json::to_string_pretty(&d.games)?)?;
 
-    let client = sunshine::Sunshine::new(&cfg.sunshine)?;
-    let report = client.sync(&apps)?;
-    if report.unchanged {
-        println!("Sunshine já está atualizado ({} jogo(s))", apps.len());
-    } else {
-        println!("Sunshine: {} removido(s), {} publicado(s)", report.removed, report.added);
+    // One server being off must not keep the games from the other.
+    let mut failed = Vec::new();
+    for server in servers {
+        let name = server.name();
+        match sunshine::Sunshine::new(cfg, server).and_then(|c| c.sync(&apps)) {
+            Ok(r) if r.unchanged => println!("{name} já está atualizado ({} jogo(s))", apps.len()),
+            Ok(r) => println!("{name}: {} removido(s), {} publicado(s)", r.removed, r.added),
+            Err(e) => {
+                eprintln!("{name}: não publicado: {e:#}");
+                failed.push(name);
+            }
+        }
     }
     if !d.skipped.is_empty() {
         println!("{} item(ns) ignorado(s); veja `tvgames scan`", d.skipped.len());
+    }
+    if !failed.is_empty() {
+        bail!("a publicação falhou em: {}", failed.join(", "));
     }
     Ok(())
 }
@@ -382,15 +418,22 @@ fn doctor(cfg: &Config) -> Result<()> {
     let ok = |b: bool| if b { "ok " } else { "FALHA" };
     println!("config: {}", config_path().display());
 
-    let sun = sunshine::Sunshine::new(&cfg.sunshine).and_then(|s| s.apps());
-    match &sun {
-        Ok(apps) => println!(
-            "[{}] Sunshine API ({} apps, {} gerenciados pelo tvgames)",
-            ok(true),
-            apps.len(),
-            apps.iter().filter(|a| sunshine::is_managed(a)).count()
-        ),
-        Err(e) => println!("[{}] Sunshine API: {e:#}", ok(false)),
+    match cfg.servers(None) {
+        Ok(servers) => {
+            for server in servers {
+                let name = server.name();
+                match sunshine::Sunshine::new(cfg, server).and_then(|s| s.apps()) {
+                    Ok(apps) => println!(
+                        "[{}] {name} API ({} apps, {} gerenciados pelo tvgames)",
+                        ok(true),
+                        apps.len(),
+                        apps.iter().filter(|a| sunshine::is_managed(a)).count()
+                    ),
+                    Err(e) => println!("[{}] {name} API: {e:#}", ok(false)),
+                }
+            }
+        }
+        Err(e) => println!("[{}] {e:#}", ok(false)),
     }
 
     match display::current_outputs() {
@@ -402,7 +445,7 @@ fn doctor(cfg: &Config) -> Result<()> {
                     let primary = if o.priority == 1 { ", principal" } else { "" };
                     println!("      {} {}{primary}", o.name, o.mode_id);
                 }
-                println!("      no Windows a troca de tela é feita pelo Sunshine (opção Display device)");
+                println!("      no Windows a troca de tela é feita pelo Sunshine/Apollo (opção Display device)");
             }
         }
         Err(e) => println!("[{}] telas: {e:#}", ok(false)),

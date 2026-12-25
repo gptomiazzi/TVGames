@@ -203,6 +203,45 @@ pub fn cleanup_leftover() {
     }
 }
 
+/// Tells when a server restart ended `launch` but left the game running: nobody runs
+/// `session stop` then.
+#[cfg(windows)]
+#[derive(Default)]
+pub struct OrphanCheck {
+    last: Option<Instant>,
+    /// `launch` was seen running, so its absence means something.
+    seen: bool,
+    gone_since: Option<Instant>,
+}
+
+#[cfg(windows)]
+impl OrphanCheck {
+    /// Cheap to call often: it looks at the processes every 2 s.
+    pub fn game_left_alone(&mut self) -> bool {
+        const EVERY: Duration = Duration::from_secs(2);
+        if self.last.is_some_and(|t| t.elapsed() < EVERY) {
+            return false;
+        }
+        self.last = Some(Instant::now());
+        // A `launch` that ended by itself, or a `session stop`, removes the record.
+        let id = std::fs::read_to_string(running_file())
+            .ok()
+            .and_then(|t| serde_json::from_str::<Running>(&t).ok())
+            .map(|r| r.id);
+        let Some(id) = id else {
+            self.gone_since = None;
+            return false;
+        };
+        if !matching_pids(&format!("tvgames.exe launch {id} ")).is_empty() {
+            self.seen = true;
+            self.gone_since = None;
+            return false;
+        }
+        // The server runs `session stop` right after ending `launch`: give it time.
+        self.seen && self.gone_since.get_or_insert_with(Instant::now).elapsed() >= GONE_GRACE
+    }
+}
+
 // ------------------------------------------------------------- processes --
 
 fn cmdline_matches(raw: &[u8], pattern_lower: &str) -> bool {
@@ -361,7 +400,10 @@ mod sys {
     }
 
     fn taskkill(pid: i32, force: bool) {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let mut cmd = Command::new("taskkill");
+        cmd.creation_flags(CREATE_NO_WINDOW);
         if force {
             cmd.arg("/F");
         }

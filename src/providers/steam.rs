@@ -1,7 +1,7 @@
 //! Steam: `libraryfolders.vdf` + `appmanifest_*.acf`.
 
 use super::Provider;
-use crate::config::Config;
+use crate::config::{Config, Server};
 use crate::model::{ArtSource, Discovery, Game, WaitSpec};
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -134,7 +134,11 @@ fn wait_pattern(appid: &str, install_dir: Option<&Path>) -> String {
 
 /// Steam's controller UI, opened inside the running Steam client.
 pub fn big_picture(steam_root: &Path) -> Game {
-    let icon = crate::sunshine::assets_dir().join("steam.png");
+    // Both servers ship the same icon.
+    let icon = [Server::Sunshine, Server::Apollo]
+        .map(|s| crate::sunshine::assets_dir(s).join("steam.png"))
+        .into_iter()
+        .find(|p| p.exists());
     Game {
         id: "steam:bigpicture".into(),
         title: "Steam Big Picture".into(),
@@ -146,7 +150,7 @@ pub fn big_picture(steam_root: &Path) -> Game {
         launch: with_url(steam_root, "steam://open/bigpicture".into()),
         env: vec![],
         wait: WaitSpec::UntilStopped { on_stop: with_url(steam_root, "steam://close/bigpicture".into()) },
-        art: icon.exists().then_some(ArtSource::File(icon)),
+        art: icon.map(ArtSource::File),
     }
 }
 

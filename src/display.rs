@@ -196,7 +196,7 @@ fn kscreen(args: &[String]) -> Result<()> {
 #[cfg(windows)]
 pub fn start(cfg: &DisplayCfg) -> Result<()> {
     eprintln!(
-        "tvgames: Windows: tela {} fica por conta do Sunshine (Configuration > Audio/Video > Display device)",
+        "tvgames: Windows: tela {} fica por conta do Sunshine/Apollo (Configuration > Audio/Video > Display device)",
         cfg.output
     );
     Ok(())

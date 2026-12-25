@@ -6,9 +6,9 @@
 //! - `GET /api/health`
 
 use crate::cheevos;
-use crate::config::{cache_dir, Config};
+use crate::config::{cache_dir, Config, Server};
 use crate::model::Game;
-use crate::sunshine::{self, Sunshine};
+use crate::sunshine::{self, Host, Sunshine};
 use anyhow::{Context, Result};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -21,12 +21,6 @@ struct Library {
     profile: Option<cheevos::Profile>,
     categories: Vec<String>,
     games: Vec<Entry>,
-}
-
-#[derive(Serialize)]
-struct Host {
-    name: String,
-    uuid: String,
 }
 
 #[derive(Serialize)]
@@ -47,11 +41,17 @@ pub fn serve(cfg: &Config, bind: &str) -> Result<()> {
     let server = tiny_http::Server::http(bind).map_err(|e| anyhow::anyhow!("binding {bind}: {e}"))?;
     spawn_cheevos_refresher(cfg.clone());
     eprintln!("tvgames: serving on http://{bind}");
+    // One client for every request: with Apollo it holds the login session.
+    let client = tv_server(cfg).and_then(|s| Ok((s, Sunshine::new(cfg, s)?)));
+    match &client {
+        Ok((s, _)) => eprintln!("tvgames: library from {}", s.name()),
+        Err(e) => eprintln!("tvgames: {e:#}"),
+    }
     for req in server.incoming_requests() {
         let url = req.url().split('?').next().unwrap_or("").to_string();
         let resp = match (req.method(), url.as_str()) {
             (tiny_http::Method::Get, "/api/health") => json(200, &serde_json::json!({"ok": true})),
-            (tiny_http::Method::Get, "/api/library") => match library(cfg) {
+            (tiny_http::Method::Get, "/api/library") => match client.as_ref().map_err(|e| anyhow::anyhow!("{e:#}")).and_then(|(s, c)| library(*s, c)) {
                 Ok(lib) => json(200, &lib),
                 Err(e) => {
                     eprintln!("tvgames: /api/library: {e:#}");
@@ -122,10 +122,15 @@ fn spawn_cheevos_refresher(cfg: Config) {
     });
 }
 
-fn library(cfg: &Config) -> Result<Library> {
+/// The server the TV plays from: `tv.server`, or the first one set up.
+fn tv_server(cfg: &Config) -> Result<Server> {
+    cfg.servers(cfg.tv.server)?.first().copied().context("nenhum servidor")
+}
+
+fn library(server: Server, client: &Sunshine) -> Result<Library> {
     let ra = cheevos::load_cache();
-    let apps = Sunshine::new(&cfg.sunshine)?.apps()?;
-    let ids = sunshine::app_ids(&apps, &sunshine::assets_dir());
+    let (apps, host) = client.apps_and_host()?;
+    let ids = sunshine::app_ids(&apps, &sunshine::assets_dir(server));
     let cache = std::fs::read_to_string(cache_dir().join("library.json")).context("library cache (run tvgames sync)")?;
     let games: HashMap<String, Game> =
         serde_json::from_str::<Vec<Game>>(&cache)?.into_iter().map(|g| (g.id.clone(), g)).collect();
@@ -133,9 +138,8 @@ fn library(cfg: &Config) -> Result<Library> {
 
     let mut entries = Vec::new();
     for (app, app_id) in apps.iter().zip(ids) {
-        let Some(cmd) = app["cmd"].as_str() else { continue };
-        let Some(game_id) = cmd.split(sunshine::MARKER).nth(1).map(str::trim) else { continue };
-        let Some(game) = games.get(game_id) else { continue };
+        let Some(game_id) = sunshine::game_id(app) else { continue };
+        let Some(game) = games.get(&game_id) else { continue };
         let app_name = app["name"].as_str().unwrap_or_default().to_string();
         let raw = if game.launcher {
             game.title.clone()
@@ -166,26 +170,7 @@ fn library(cfg: &Config) -> Result<Library> {
     let mut categories: Vec<String> = entries.iter().map(|e| e.category.clone()).collect();
     categories.sort();
     categories.dedup();
-    Ok(Library { host: host_info(), profile: ra.profile().cloned(), categories, games: entries })
-}
-
-fn host_info() -> Host {
-    let dir = dirs::config_dir().unwrap_or_default().join("sunshine");
-    let uuid = std::fs::read_to_string(dir.join("sunshine_state.json"))
-        .ok()
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        .and_then(|v| v["root"]["uniqueid"].as_str().map(String::from))
-        .unwrap_or_default();
-    let name = std::fs::read_to_string(dir.join("sunshine.conf"))
-        .ok()
-        .and_then(|t| {
-            t.lines()
-                .filter_map(|l| l.split_once('='))
-                .find(|(k, _)| k.trim() == "sunshine_name")
-                .map(|(_, v)| v.trim().to_string())
-        })
-        .unwrap_or_default();
-    Host { name, uuid }
+    Ok(Library { host, profile: ra.profile().cloned(), categories, games: entries })
 }
 
 /// `"Donkey Kong Country 2 (USA) (En,Fr)"` → `("Donkey Kong Country 2", ["USA", "En,Fr"])`.

@@ -44,6 +44,22 @@ function Tem-Sunshine {
         (Test-Path (Join-Path $env:ProgramFiles 'Sunshine\sunshine.exe'))
 }
 
+function Tem-Apollo {
+    (Get-Service -Name ApolloService -ErrorAction SilentlyContinue) -or
+        (Test-Path (Join-Path $env:ProgramFiles 'Apollo\sunshine.exe'))
+}
+
+# Endereço do painel web: a porta dele é a "port" do sunshine.conf + 1.
+function Url-Painel($servidor) {
+    $porta = 47989
+    $conf = Join-Path $env:ProgramFiles "$servidor\config\sunshine.conf"
+    if (Test-Path $conf) {
+        $m = Select-String -LiteralPath $conf -Pattern '^\s*port\s*=\s*(\d+)' | Select-Object -First 1
+        if ($m) { $porta = [int]$m.Matches[0].Groups[1].Value }
+    }
+    return "https://localhost:$($porta + 1)"
+}
+
 function Tem-MSVC {
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
     if (-not (Test-Path $vswhere)) { return $false }
@@ -58,7 +74,9 @@ $pendencias = @()
 # 1. Programas necessários ---------------------------------------------------
 Titulo 'Programas necessários'
 
+if (Tem-Apollo) { Ok 'Apollo' }
 if (Tem-Sunshine) { Ok 'Sunshine' }
+elseif (Tem-Apollo) { Info 'Sunshine não instalado: o Apollo será usado no lugar dele' }
 elseif ($Verificar) { Falta 'Sunshine'; $pendencias += 'Sunshine' }
 elseif (Perguntar 'Sunshine não encontrado. Instalar agora?') { Instalar-Winget 'LizardByte.Sunshine' 'Sunshine' }
 else { throw 'o TVGames precisa do Sunshine' }
@@ -103,18 +121,23 @@ $cfgPath = Join-Path $env:APPDATA 'tvgames\config.toml'
 if (Test-Path $cfgPath) {
     Ok "config já existe em $cfgPath (não foi alterada)"
 } else {
-    Info 'O tvgames publica os jogos pelo painel web do Sunshine.'
-    Info 'Se ainda não fez isso, abra https://localhost:47990 no navegador e crie o usuário e a'
-    Info 'senha do Sunshine (o aviso de certificado é normal, é o próprio PC).'
-    Start-Process 'https://localhost:47990' -ErrorAction SilentlyContinue
+    $servidor = 'Sunshine'
+    if (Tem-Apollo) {
+        if (-not (Tem-Sunshine) -or (Perguntar 'Publicar os jogos no Apollo, em vez do Sunshine?')) { $servidor = 'Apollo' }
+    }
+    $url = Url-Painel $servidor
+    Info "O tvgames publica os jogos pelo painel web do $servidor."
+    Info "Se ainda não fez isso, abra $url no navegador e crie o usuário e a"
+    Info "senha do $servidor (o aviso de certificado é normal, é o próprio PC)."
+    Start-Process $url -ErrorAction SilentlyContinue
     Read-Host '  Quando tiver o usuário e a senha, aperte Enter'
-    $usuario = Read-Host '  Usuário do Sunshine'
-    $seguro = Read-Host '  Senha do Sunshine' -AsSecureString
+    $usuario = Read-Host "  Usuário do $servidor"
+    $seguro = Read-Host "  Senha do $servidor" -AsSecureString
     $senha = [Runtime.InteropServices.Marshal]::PtrToStringAuto(
         [Runtime.InteropServices.Marshal]::SecureStringToBSTR($seguro))
     # A senha vai por variável de ambiente, não pela linha de comando.
     $env:TVGAMES_SUNSHINE_PASSWORD = $senha
-    try { & $tvgames init --sunshine-user $usuario }
+    try { & $tvgames init --server $servidor.ToLower() --url $url --sunshine-user $usuario }
     finally { Remove-Item Env:TVGAMES_SUNSHINE_PASSWORD -ErrorAction SilentlyContinue; $senha = $null }
     if ($LASTEXITCODE -ne 0) { throw 'tvgames init falhou' }
     Ok "config criada em $cfgPath"
@@ -142,12 +165,30 @@ if (Get-NetFirewallRule -DisplayName 'tvgames serve' -ErrorAction SilentlyContin
     else { Falta 'a regra do firewall não foi criada' }
 }
 
-# 5. Conferir e publicar ------------------------------------------------------
+# 5. Área de Trabalho Remota --------------------------------------------------
+Titulo 'Área de Trabalho Remota'
+# Sem administrador o Windows nega a consulta a uma tarefa do SYSTEM. O instalador só
+# copia o script depois de criar a tarefa, então o arquivo indica que ela existe.
+$liberarTela = Join-Path $env:ProgramFiles 'TVGames\liberar-tela.ps1'
+if (Test-Path -LiteralPath $liberarTela) {
+    Ok 'tarefa tvgames-liberar-tela já existe'
+} else {
+    Info 'Com a Área de Trabalho Remota aberta, o servidor não consegue abrir jogos. O TVGames pode'
+    Info 'encerrar essa conexão sozinho quando você tentar abrir um. O PC fica desbloqueado na tela.'
+    if (Perguntar 'Ativar isso? Vai pedir permissão de administrador.' $false) {
+        $instalar = Join-Path $PSScriptRoot 'windows\instalar-liberar-tela.ps1'
+        Start-Process powershell -Verb RunAs -Wait -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$instalar`""
+        if (Test-Path -LiteralPath $liberarTela) { Ok 'tarefa tvgames-liberar-tela criada' }
+        else { Falta 'a tarefa tvgames-liberar-tela não foi criada' }
+    }
+}
+
+# 6. Conferir e publicar ------------------------------------------------------
 Titulo 'Conferindo'
 & $tvgames doctor
 Titulo 'Jogos encontrados'
 & $tvgames scan
-if (Perguntar 'Publicar esses jogos no Sunshine agora (tvgames sync)?') {
+if (Perguntar 'Publicar esses jogos agora (tvgames sync)?') {
     & $tvgames sync
 }
 

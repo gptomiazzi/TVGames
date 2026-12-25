@@ -6,7 +6,9 @@ no PC e é transmitido para a TV com o controle Bluetooth da TV.
 
 ## Peças
 
-- **Sunshine** (PC) + **Moonlight** (TV): streaming e controle. Não fazem parte deste repo.
+- **Sunshine** ou **Apollo** (PC) + **Moonlight** (TV): streaming e controle. Não fazem parte
+  deste repo. Onde este README diz Sunshine, vale também para o Apollo; veja
+  [Apollo](#apollo).
 - **`tvgames`** (Rust, raiz do repo): descobre os jogos, gera capas, publica os apps no
   Sunshine, prepara a tela durante a sessão e serve a biblioteca para a TV.
 - **`tv-app/`** (Android TV, Kotlin + Compose for TV): a interface de cards. Ao escolher um
@@ -29,7 +31,7 @@ Usados pelo Sunshine (configurados pelo `sync` em cada app):
 - `tvgames launch <id>`: abre o jogo e espera ele fechar; ao sair do stream, encerra a
   árvore de processos inteira.
 - `tvgames session start|stop`: tela de stream como principal, script KWin que leva
-  janelas novas para ela e atalho **Select + Start (segurar 1 s)** para sair.
+  janelas novas para ela e atalho **Select + Start + L1 + R1** para sair.
 
 Fontes de jogos (`src/providers/`): Steam, Heroic (sideload/Epic), Hydra, emuladores por
 configuração (`[emulators.<nome>]` no `config.toml`, sem recompilar) e jogos avulsos, direto
@@ -57,6 +59,44 @@ Restart=on-failure
 [Install]
 WantedBy=default.target
 ```
+
+### Apollo
+
+O [Apollo](https://github.com/ClassicOldSong/Apollo) é um derivado do Sunshine. A versão
+[Apollo Extended](https://github.com/Taveszfito/Apollo-Extended), com o Moonlight Extended
+(Windows) no cliente, leva o DualSense inteiro pelo stream (gatilhos adaptativos e vibração
+háptica). Para publicar nele, acrescente a seção `[apollo]` ao `config.toml`:
+
+```toml
+[sunshine]
+url = "https://localhost:47990"
+username = "..."
+password = "..."
+
+[apollo]
+url = "https://localhost:48981"    # painel do Apollo: a "port" dele + 1
+username = "..."                   # usuário e senha do painel do Apollo
+password = "..."
+```
+
+- Vale todo servidor que tiver `password`: um só ou os dois. `tvgames sync` publica em
+  todos; `tvgames sync --server apollo`, só nele. Se um estiver fora do ar, o outro é
+  atualizado mesmo assim. Antes de tirar um servidor da config, note que os jogos já
+  publicados nele continuam lá.
+- O atalho de sair fecha o jogo no servidor que abriu a sessão.
+- O app da TV usa um servidor: o Sunshine, se estiver na config, ou o Apollo. Para escolher,
+  ponha `server = "apollo"` na seção `[tv]` e reinicie o `tvgames serve`.
+- O Apollo aceita um login por vez: quando o `tvgames` acessa a API, o painel aberto no
+  navegador pede login de novo.
+- Cada aparelho pareado começa só podendo ver. Libere abrir jogos e usar o controle no
+  painel, na aba do PIN.
+- O atalho de sair (**Create + Options + L1 + R1** no DualSense) também lê o DualSense virtual do
+  Apollo Extended. O Moonlight Extended 1.2 reserva Create + PS para o Menu Rápido e não envia
+  nenhum aperto do Create; por isso, em sessões do Apollo, o `tvgames` age com
+  **Options + L1 + R1** segurados por `hold_ms`, com ou sem o Create. Para o Create chegar aos
+  jogos, troque o atalho de controle em *Quick Menu shortcuts*, nas configurações do Moonlight.
+- Sair do stream de qualquer forma (Ctrl+Alt+Shift+Q, notebook fechado, queda da rede) também
+  fecha o jogo no Apollo: o `sync` publica os jogos com `terminate-on-pause`.
 
 ### Windows
 
@@ -87,10 +127,19 @@ O `tvgames` também roda num PC Windows (Linux continua suportado). Diferenças:
 - **DualSense direto no PC:** para ter gatilhos adaptativos e vibração háptica, pareie o
   DualSense (ou DualSense Edge) no PC, por USB ou Bluetooth, e não na TV. O stream leva só
   imagem e som, e o jogo vê o controle de verdade. O atalho também lê esses controles, por
-  HID e só leitura: Create + Options valem como Select + Start, e o PS vale como `guide`.
+  HID e só leitura: Create vale como `select`, Options como `start`, e o PS vale como `guide`.
 - **Encerrar o jogo:** o Sunshine encerra o `launch` sem aviso. O que ficou rodando fora
   dele (jogo da Steam, Big Picture) é fechado pelo `session stop`: primeiro pede para
   fechar a janela e, depois de 10 s, força.
+- **Área de Trabalho Remota:** Sunshine e Apollo abrem os jogos com o usuário da tela
+  física. Com a Área de Trabalho Remota em uso ela fica sem usuário, e o jogo não abre
+  ("Failed to start the specified application"). A tarefa opcional `tvgames-liberar-tela`
+  acompanha o log do servidor e, quando um jogo é recusado por isso, encerra a conexão
+  remota e devolve a sessão à tela. A primeira tentativa falha; espere uns 10 s e abra o jogo
+  de novo. Vale também se você só fechou a janela da Área de Trabalho Remota. **O PC fica
+  desbloqueado na tela física.** Para instalar ou remover, como administrador: `windows\instalar-liberar-tela.ps1` (com `-Remover`).
+  Com `-AoFechar`, a sessão volta à tela assim que a Área de Trabalho Remota é fechada ou cai, e a
+  primeira tentativa já funciona; espere uns 15 s depois de fechá-la.
 - **Steam:** acha a pasta pelo registro (`SteamPath`), abre com `steam.exe` e acompanha
   o jogo pelos processos que rodam da pasta de instalação dele.
 - **Hydra:** jogos `.exe` rodam direto (sem Proton). **Heroic:** `%APPDATA%\heroic` e
