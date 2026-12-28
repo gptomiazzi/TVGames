@@ -95,8 +95,9 @@ password = "..."
   nenhum aperto do Create; por isso, em sessões do Apollo, o `tvgames` age com
   **Options + L1 + R1** segurados por `hold_ms`, com ou sem o Create. Para o Create chegar aos
   jogos, troque o atalho de controle em *Quick Menu shortcuts*, nas configurações do Moonlight.
-- Sair do stream de qualquer forma (Ctrl+Alt+Shift+Q, notebook fechado, queda da rede) também
-  fecha o jogo no Apollo: o `sync` publica os jogos com `terminate-on-pause`.
+- Se o stream cair ou for fechado sem o atalho (queda da rede, Ctrl+Alt+Shift+Q, notebook
+  fechado), o jogo continua aberto no Apollo: abra-o de novo no Moonlight para continuar.
+  Para fechar o jogo, use o atalho de sair ou *Quit App* no Moonlight.
 
 ### Windows
 

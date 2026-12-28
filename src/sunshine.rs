@@ -158,12 +158,12 @@ impl Sunshine {
         Ok(())
     }
 
-    /// Leaving the stream (Ctrl+Alt+Shift+Q, a closed notebook) only pauses the app on
-    /// Apollo and leaves the game running, unless the app says otherwise.
+    /// On Apollo a lost stream (network drop, Ctrl+Alt+Shift+Q) only pauses the app: the
+    /// game stays open to be resumed. Sent explicitly to undo an app published with `true`.
     fn adapt(&self, app: &Value) -> Value {
         let mut app = app.clone();
         if self.server == Server::Apollo {
-            app["terminate-on-pause"] = json!(true);
+            app["terminate-on-pause"] = json!(false);
         }
         app
     }
@@ -499,7 +499,7 @@ mod tests {
         assert_eq!(host, Host { name: "Apollo".into(), uuid: "H".into() });
         let got: Vec<_> = apps.iter().map(|a| (a["name"].as_str().unwrap(), a["uuid"].as_str().unwrap())).collect();
         assert_eq!(got, [("Desktop", "D"), ("New name", "A"), ("B", "NEW")]);
-        assert!(apps[1..].iter().all(|a| a["terminate-on-pause"] == json!(true)));
+        assert!(apps[1..].iter().all(|a| a["terminate-on-pause"] == json!(false)));
         assert!(client.sync(&desired).unwrap().unchanged);
         client.close_app().unwrap();
         assert_eq!(log.lock().unwrap().iter().filter(|l| l.ends_with("/api/login")).count(), 1);
